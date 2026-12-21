@@ -4,6 +4,13 @@ import FoundationNetworking
 #endif
 
 enum TestFailure: Error { case expectedFailure, simulatedTimeout }
+private struct MockRepo: Encodable {
+    let id: Int
+    let full_name: String
+    let visibility: String
+    let archived: Bool
+}
+
 actor Tape {
     var status = "private"
     var requests: [(String, String?)] = []
@@ -20,9 +27,8 @@ actor Tape {
             status = body
             if lostResponse { throw TestFailure.simulatedTimeout }
         }
-        let bytes = Data(""" 
-        {"id":\(changeID ? 8 : 7),"full_name":"example/demo","visibility":"\(status)","archived":false}
-        """.utf8)
+        let reply = MockRepo(id: changeID ? 8 : 7, full_name: "example/demo", visibility: status, archived: false)
+        let bytes = try JSONEncoder().encode(reply)
         return (bytes, HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
     }
 }

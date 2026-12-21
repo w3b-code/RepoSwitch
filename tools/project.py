@@ -12,19 +12,22 @@ def refs(names): return '(' + ', '.join(uid(x) for x in names) + ',)'
 def add(name, body): objects[name] = body
 
 files = sorted(p.relative_to(root).as_posix() for p in (root / 'Sources').glob('*.swift'))
+asset = 'Assets.xcassets'
+add(asset, 'isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>";')
+add('build:assets', f'isa = PBXBuildFile; fileRef = {uid(asset)};')
 for f in files:
     add(f, f'isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "{f}"; sourceTree = "<group>";')
     add(f'build:{f}', f'isa = PBXBuildFile; fileRef = {uid(f)};')
 add('product', 'isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = RepoSwitch.app; sourceTree = BUILT_PRODUCTS_DIR;')
-add('main', f'isa = PBXGroup; children = {refs(files + ["products"])}; sourceTree = "<group>";')
+add('main', f'isa = PBXGroup; children = {refs(files + [asset, "products"])}; sourceTree = "<group>";')
 add('products', f'isa = PBXGroup; children = {refs(["product"])}; name = Products; sourceTree = "<group>";')
-for group, kind, members in [('sources', 'Sources', ['build:' + p for p in files]), ('frameworks', 'Frameworks', []), ('resources', 'Resources', [])]:
+for group, kind, members in [('sources', 'Sources', ['build:' + p for p in files]), ('frameworks', 'Frameworks', []), ('resources', 'Resources', ['build:assets'])]:
     add(group, f'isa = PBX{kind}BuildPhase; buildActionMask = 2147483647; files = {refs(members) if members else "()"}; runOnlyForDeploymentPostprocessing = 0;')
 for flavor in ('project', 'target'):
     for config in ('Debug', 'Release'):
         settings = 'SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 16.0; SWIFT_VERSION = 5.0;'
         if flavor == 'target':
-            settings += ' GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_CFBundleDisplayName = RepoSwitch; INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools"; INFOPLIST_KEY_UILaunchScreen_Generation = YES; INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES; PRODUCT_NAME = RepoSwitch; PRODUCT_BUNDLE_IDENTIFIER = "io.reposwitch.mobile"; TARGETED_DEVICE_FAMILY = 1; MARKETING_VERSION = 1.0; CURRENT_PROJECT_VERSION = 1;'
+            settings += ' ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_CFBundleDisplayName = RepoSwitch; INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools"; INFOPLIST_KEY_UILaunchScreen_Generation = YES; INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES; PRODUCT_NAME = RepoSwitch; PRODUCT_BUNDLE_IDENTIFIER = "io.reposwitch.mobile"; TARGETED_DEVICE_FAMILY = 1; MARKETING_VERSION = 1.0; CURRENT_PROJECT_VERSION = 1;'
         if config == 'Debug':
             settings += ' SWIFT_OPTIMIZATION_LEVEL = "-Onone";'
         add(flavor + config, f'isa = XCBuildConfiguration; name = {config}; buildSettings = {{ {settings} }};')
