@@ -118,7 +118,6 @@ struct ContentView: View {
     @State private var value = ""
     @State private var draftToken = ""
     @State private var formError: String?
-    @Environment(\.scenePhase) private var phase
 
     var body: some View {
         NavigationStack {
@@ -135,30 +134,8 @@ struct ContentView: View {
                         Text("Добавьте репозитории, которыми хотите управлять.").foregroundStyle(.secondary)
                     }
                     ForEach(model.entries) { repo in
-                        VStack(alignment: .leading, spacing: 9) {
-                            Text(repo.name).font(.headline).textSelection(.enabled)
-                            if let state = model.states[repo.id] {
-                                status(state)
-                                if state.editable {
-                                    Button {
-                                        Task { await model.toggle(repo) }
-                                    } label: {
-                                        Label(state.visibility == "private" ? "Сделать публичным" : "Сделать приватным",
-                                              systemImage: state.visibility == "private" ? "lock.open" : "lock")
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .tint(state.visibility == "private" ? .orange : .blue)
-                                    .disabled(model.busy || !model.hasToken)
-                                    .accessibilityLabel((state.visibility == "private" ? "Сделать публичным " : "Сделать приватным ") + repo.name)
-                                }
-                            } else if let problem = model.errors[repo.id] {
-                                Text(problem).font(.footnote).foregroundStyle(.secondary)
-                            } else {
-                                Text("Видимость не проверена").font(.footnote).foregroundStyle(.secondary)
-                            }
-                        }
-                        .padding(.vertical, 6)
+                        repositoryRow(repo)
+                        .listRowBackground(rowBackground(model.states[repo.id]))
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button(role: .destructive) { model.remove(repo) } label: { Label("Убрать из списка", systemImage: "trash") }
                                 .disabled(model.busy)
@@ -188,19 +165,67 @@ struct ContentView: View {
             }
             .refreshable { await model.refresh() }
             .task { await model.refresh() }
-            .onChange(of: phase) { phase in
-                if phase == .active { Task { await model.refresh() } }
-            }
             .sheet(isPresented: $adding) { addSheet }
             .sheet(isPresented: $settings, onDismiss: { draftToken = "" }) { settingsSheet }
         }
+    }
+
+    private func repositoryRow(_ repo: SavedRepo) -> some View {
+        let state = model.states[repo.id]
+        return HStack(alignment: .top, spacing: 14) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(repo.name)
+                    .font(.headline)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let state {
+                    status(state)
+                } else if let problem = model.errors[repo.id] {
+                    Text(problem).font(.footnote).foregroundStyle(.secondary)
+                } else {
+                    Text("Видимость не проверена").font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if let state, state.editable {
+                let isPublic = state.visibility == "public"
+                Button {
+                    Task { await model.toggle(repo) }
+                } label: {
+                    Text(isPublic ? "Закрыть" : "Открыть")
+                        .font(.subheadline.weight(.semibold))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .frame(minWidth: 112, minHeight: 44)
+                        .foregroundStyle(.white)
+                        .background(actionColor(isPublic), in: RoundedRectangle(cornerRadius: 8))
+                        .contentShape(RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+                .opacity(model.busy || !model.hasToken ? 0.55 : 1)
+                .disabled(model.busy || !model.hasToken)
+                .accessibilityLabel((isPublic ? "Сделать приватным " : "Сделать публичным ") + repo.name)
+            }
+        }
+        .padding(.vertical, 8)
+    }
+
+    private func actionColor(_ isPublic: Bool) -> Color {
+        isPublic ? Color(red: 0.66, green: 0.15, blue: 0.22) : Color(red: 0.07, green: 0.43, blue: 0.30)
+    }
+
+    private func rowBackground(_ repo: GitHubRepo?) -> Color {
+        guard let repo, repo.supported else { return Color(uiColor: .secondarySystemGroupedBackground) }
+        return (repo.visibility == "public" ? Color.green : Color.red).opacity(0.16)
     }
 
     private func status(_ repo: GitHubRepo) -> some View {
         Label(repo.visibility == "public" ? "Публичный" : repo.visibility == "private" ? "Приватный" : "Внутренний",
               systemImage: repo.visibility == "public" ? "globe" : "lock.fill")
             .font(.subheadline)
-            .foregroundStyle(repo.visibility == "public" ? Color.orange : Color.secondary)
+            .foregroundStyle(.secondary)
     }
 
     private func openSettings() {
