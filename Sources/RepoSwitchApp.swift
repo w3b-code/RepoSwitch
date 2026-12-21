@@ -14,15 +14,26 @@ final class Repos: ObservableObject {
     @Published var errors: [Int64: String] = [:]
     @Published var busy = false
     @Published var hasToken = false
+    @Published private(set) var confirmedExpiration: Date?
+    @Published private(set) var manualExpiration: Date?
+    @Published private(set) var tokenRejected = false
     @Published var message: String?
     private let api = GitHub.live
     private let defaults = UserDefaults.standard
     private static let key = "favorite-repositories.v1"
+    private static let confirmedKey = "github-token-expiration-confirmed.v1"
+    private static let manualKey = "github-token-expiration-manual.v1"
+    private var tokenVersion = UUID()
+    private var checkingExpiration = false
 
     init() {
         entries = UserDefaults.standard.data(forKey: Self.key)
             .flatMap { try? JSONDecoder().decode([SavedRepo].self, from: $0) } ?? []
         hasToken = (try? Vault.get()) != nil
+        if hasToken {
+            confirmedExpiration = defaults.object(forKey: Self.confirmedKey) as? Date
+            manualExpiration = defaults.object(forKey: Self.manualKey) as? Date
+        }
     }
 
     private func persist() throws {
@@ -34,8 +45,14 @@ final class Repos: ObservableObject {
         return value
     }
 
-    func saveToken(_ input: String) throws {
+    func saveToken(_ input: String, manualDate: Date?) throws {
         try Vault.save(input)
+        tokenVersion = UUID()
+        checkingExpiration = false
+        tokenRejected = false
+        confirmedExpiration = nil
+        defaults.removeObject(forKey: Self.confirmedKey)
+        updateManualExpiration(manualDate)
         hasToken = true
         states = [:]
         errors = [:]
@@ -45,11 +62,41 @@ final class Repos: ObservableObject {
     func removeToken() {
         do {
             try Vault.remove()
+            tokenVersion = UUID()
+            checkingExpiration = false
+            tokenRejected = false
+            confirmedExpiration = nil
+            defaults.removeObject(forKey: Self.confirmedKey)
+            updateManualExpiration(nil)
             hasToken = false
             states = [:]
             errors = [:]
             message = nil
         } catch { message = error.localizedDescription }
+    }
+
+    func updateManualExpiration(_ date: Date?) {
+        manualExpiration = date.flatMap { Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: $0))?.addingTimeInterval(-1) }
+        defaults.set(manualExpiration, forKey: Self.manualKey)
+    }
+
+    func refreshExpiration() async {
+        guard hasToken, !checkingExpiration else { return }
+        let version = tokenVersion
+        checkingExpiration = true
+        defer { if tokenVersion == version { checkingExpiration = false } }
+        do {
+            let date = try await api.tokenExpiration(token())
+            guard version == tokenVersion else { return }
+            confirmedExpiration = date
+            defaults.set(date, forKey: Self.confirmedKey)
+            tokenRejected = false
+        } catch RepoError.rejected(401) {
+            guard version == tokenVersion else { return }
+            tokenRejected = true
+        } catch {
+            // An offline check doesn't erase the last confirmed date.
+        }
     }
 
     func remove(_ repo: SavedRepo) {
@@ -117,6 +164,8 @@ struct ContentView: View {
     @State private var settings = false
     @State private var value = ""
     @State private var draftToken = ""
+    @State private var manualDateOn = false
+    @State private var draftDate = Date()
     @State private var formError: String?
 
     var body: some View {
@@ -127,6 +176,13 @@ struct ContentView: View {
                         Button { openSettings() } label: { Label("Подключить GitHub", systemImage: "key.fill") }
                     } footer: {
                         Text("Один раз добавьте токен. Коды 2FA приложение не запрашивает и не хранит.")
+                    }
+                }
+                if model.hasToken {
+                    Section {
+                        TimelineView(.periodic(from: .now, by: 60)) { context in
+                            expirationStatus(at: context.date)
+                        }
                     }
                 }
                 Section("Репозитории") {
@@ -156,18 +212,57 @@ struct ContentView: View {
                     if model.busy {
                         ProgressView().accessibilityLabel("Запрос к GitHub")
                     } else {
-                        Button { Task { await model.refresh() } } label: { Image(systemName: "arrow.clockwise") }
+                        Button { Task { await refreshAll() } } label: { Image(systemName: "arrow.clockwise") }
                             .accessibilityLabel("Обновить").disabled(!model.hasToken)
                     }
                     Button { value = ""; formError = nil; adding = true } label: { Image(systemName: "plus") }
                         .accessibilityLabel("Добавить репозиторий").disabled(!model.hasToken || model.busy)
                 }
             }
-            .refreshable { await model.refresh() }
-            .task { await model.refresh() }
+            .refreshable { await refreshAll() }
+            .task { await refreshAll() }
             .sheet(isPresented: $adding) { addSheet }
             .sheet(isPresented: $settings, onDismiss: { draftToken = "" }) { settingsSheet }
         }
+    }
+
+    private func refreshAll() async {
+        async let expiration: Void = model.refreshExpiration()
+        await model.refresh()
+        await expiration
+    }
+
+    private func expirationStatus(at now: Date) -> some View {
+        let date = model.confirmedExpiration ?? model.manualExpiration
+        let remaining = date.map { $0.timeIntervalSince(now) }
+        let subtitle: String
+        if model.tokenRejected {
+            subtitle = "GitHub не принимает токен"
+        } else if let date, let remaining {
+            if remaining <= 0 {
+                subtitle = "Срок истёк"
+            } else if remaining >= 86_400 {
+                subtitle = "Осталось \(Int(ceil(remaining / 86_400))) дн. · до \(date.formatted(date: .abbreviated, time: .omitted))"
+            } else {
+                subtitle = "Меньше суток · до \(date.formatted(date: .omitted, time: .shortened))"
+            }
+        } else {
+            subtitle = "Дата не указана. Можно добавить в настройках."
+        }
+        let urgent = model.tokenRejected || (remaining.map { $0 < 7 * 86_400 } ?? false)
+        return HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "key")
+                .foregroundStyle(urgent ? Color.orange : Color.secondary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Срок токена").font(.subheadline.weight(.semibold))
+                Text(subtitle).font(.footnote).foregroundStyle(urgent ? Color.orange : Color.secondary)
+                if date != nil, model.confirmedExpiration == nil, !model.tokenRejected {
+                    Text("По указанной дате").font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private func repositoryRow(_ repo: SavedRepo) -> some View {
@@ -230,6 +325,8 @@ struct ContentView: View {
 
     private func openSettings() {
         draftToken = ""
+        manualDateOn = model.manualExpiration != nil
+        draftDate = model.manualExpiration ?? Date()
         formError = nil
         settings = true
     }
@@ -272,6 +369,10 @@ struct ContentView: View {
                     }
                     Text("Выберите только нужные репозитории и право Administration: Read and write. Токен хранится в Связке ключей; пароль и коды 2FA приложению не нужны.")
                         .font(.footnote)
+                    Toggle("Указать дату вручную", isOn: $manualDateOn)
+                    if manualDateOn {
+                        DatePicker("Действует до", selection: $draftDate, displayedComponents: .date)
+                    }
                     if let formError { Text(formError).foregroundStyle(.red) }
                     if model.hasToken {
                         Button("Удалить токен с iPhone", role: .destructive) { model.removeToken(); draftToken = ""; settings = false }
@@ -285,12 +386,17 @@ struct ContentView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Сохранить") {
                         do {
-                            try model.saveToken(draftToken)
+                            let manual = manualDateOn ? draftDate : nil
+                            if draftToken.isEmpty {
+                                model.updateManualExpiration(manual)
+                            } else {
+                                try model.saveToken(draftToken, manualDate: manual)
+                            }
                             draftToken = ""
                             settings = false
-                            Task { await model.refresh() }
+                            Task { await refreshAll() }
                         } catch { formError = error.localizedDescription }
-                    }.disabled(draftToken.isEmpty)
+                    }.disabled(draftToken.isEmpty && !model.hasToken)
                 }
             }
         }

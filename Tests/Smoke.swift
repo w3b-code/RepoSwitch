@@ -38,6 +38,18 @@ struct Tests {
     static func main() async throws {
         let token = "github_pat_mock_only_" + String(repeating: "A", count: 40)
         let repo = SavedRepo(id: 7, name: "example/demo")
+        let iso = ISO8601DateFormatter().date(from: "2027-01-02T03:04:05Z")
+        precondition(iso != nil && GitHub.parseExpiration("2027-01-02 03:04:05 UTC") == iso)
+        precondition(GitHub.parseExpiration("2027-01-02T03:04:05Z") == iso)
+        precondition(GitHub.parseExpiration(nil) == nil && GitHub.parseExpiration("never") == nil)
+        let expiryAPI = GitHub { req in
+            precondition(req.url?.absoluteString == "https://api.github.com/user")
+            precondition(req.httpMethod == "GET")
+            return (Data(), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil,
+                    headerFields: ["GitHub-Authentication-Token-Expiration": "2027-01-02 03:04:05 UTC"])!)
+        }
+        let returnedExpiry = try await expiryAPI.tokenExpiration(token)
+        precondition(returnedExpiry == iso)
         let parsed = try GitHub.name("https://github.com/example/demo/")
         precondition(parsed == repo.name)
         for bad in ["https://evil.example/example/demo", "example/../demo", "example/demo?token=x", "https://github.com/example/%64emo"] {

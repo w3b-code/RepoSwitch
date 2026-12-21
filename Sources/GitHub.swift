@@ -92,6 +92,26 @@ struct GitHub {
         return value
     }
 
+    func tokenExpiration(_ token: String) async throws -> Date? {
+        let request = try authorizedRequest(path: "user", token: token)
+        let (_, response) = try await transport(request)
+        guard let http = response as? HTTPURLResponse else { throw RepoError.unclear }
+        guard (200...299).contains(http.statusCode) else { throw RepoError.rejected(http.statusCode) }
+        return Self.parseExpiration(http.value(forHTTPHeaderField: "GitHub-Authentication-Token-Expiration"))
+    }
+
+    static func parseExpiration(_ header: String?) -> Date? {
+        guard let raw = header?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        if let date = ISO8601DateFormatter().date(from: raw) { return date }
+        let date = DateFormatter()
+        date.locale = Locale(identifier: "en_US_POSIX")
+        date.calendar = Calendar(identifier: .gregorian)
+        date.timeZone = TimeZone(secondsFromGMT: 0)
+        date.isLenient = false
+        date.dateFormat = "yyyy-MM-dd HH:mm:ss zzz"
+        return date.date(from: raw)
+    }
+
     func read(name: String, token: String) async throws -> GitHubRepo {
         try await request(name: name, token: token, visibility: nil)
     }
@@ -124,13 +144,7 @@ struct GitHub {
 
     private func request(name: String, token: String, visibility: String?) async throws -> GitHubRepo {
         let name = try Self.name(name)
-        let token = try Self.validateToken(token)
-        guard let url = URL(string: "https://api.github.com/repos/" + name) else { throw RepoError.name }
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
-        req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
-        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        req.setValue("2026-03-10", forHTTPHeaderField: "X-GitHub-Api-Version")
-        req.setValue("RepoSwitch-iOS", forHTTPHeaderField: "User-Agent")
+        var req = try authorizedRequest(path: "repos/" + name, token: token)
         if let visibility {
             req.httpMethod = "PATCH"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -142,5 +156,16 @@ struct GitHub {
         let remote = try JSONDecoder().decode(GitHubRepo.self, from: data)
         guard remote.full_name.caseInsensitiveCompare(name) == .orderedSame else { throw RepoError.changed }
         return remote
+    }
+
+    private func authorizedRequest(path: String, token: String) throws -> URLRequest {
+        let token = try Self.validateToken(token)
+        guard let url = URL(string: "https://api.github.com/" + path) else { throw RepoError.name }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+        req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("2026-03-10", forHTTPHeaderField: "X-GitHub-Api-Version")
+        req.setValue("RepoSwitch-iOS", forHTTPHeaderField: "User-Agent")
+        return req
     }
 }
