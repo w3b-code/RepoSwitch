@@ -1,13 +1,13 @@
 name: Build RepoSwitch for iPhone
 on:
   push:
-    branches: [main]
+    branches: [main, feature/actions-history]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   ios:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -15,7 +15,7 @@ jobs:
           persist-credentials: false
       - name: Test GitHub transport (mock, no repo writes)
         run: |
-          swiftc -parse-as-library Sources/GitHub.swift Tests/Smoke.swift -o "$RUNNER_TEMP/repo-tests"
+          swiftc -swift-version 5 -parse-as-library Sources/GitHub.swift Tests/Smoke.swift -o "$RUNNER_TEMP/repo-tests"
           "$RUNNER_TEMP/repo-tests"
       - name: Build unsigned iPhone archive
         run: |
@@ -31,12 +31,14 @@ jobs:
           app="$RUNNER_TEMP/RepoSwitch.xcarchive/Products/Applications/RepoSwitch.app"
           /usr/libexec/PlistBuddy -c 'Print :DTPlatformName' "$app/Info.plist" | grep -qx iphoneos
           lipo "$app/RepoSwitch" -verify_arch arm64
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist" | grep -qx 1.1
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist" | grep -qx 2
           ditto "$app" "$RUNNER_TEMP/repo-output/Payload/RepoSwitch.app"
           cd "$RUNNER_TEMP/repo-output"
-          zip -qry RepoSwitch-unsigned.ipa Payload
-          unzip -tq RepoSwitch-unsigned.ipa
+          zip -qry RepoSwitch-1.1-unsigned.ipa Payload
+          unzip -tq RepoSwitch-1.1-unsigned.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: RepoSwitch-unsigned
-          path: ${{ runner.temp }}/repo-output/RepoSwitch-unsigned.ipa
+          name: RepoSwitch-1.1-unsigned
+          path: ${{ runner.temp }}/repo-output/RepoSwitch-1.1-unsigned.ipa
           if-no-files-found: error

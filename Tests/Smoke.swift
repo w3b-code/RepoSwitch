@@ -33,6 +33,57 @@ actor Tape {
     }
 }
 
+private actor ReadOnlyTape {
+    var urls: [String] = []
+    func recorded() -> [String] { urls }
+
+    private func repo(_ id: Int, _ name: String, _ visibility: String = "private",
+                      archived: Bool = false, admin: Bool = true) -> [String: Any] {
+        ["id": id, "full_name": name, "visibility": visibility, "archived": archived,
+         "permissions": ["admin": admin]]
+    }
+    func respond(_ request: URLRequest) throws -> (Data, URLResponse) {
+        guard let url = request.url else { throw TestFailure.expectedFailure }
+        precondition(url.host == "api.github.com" && request.httpMethod == "GET" && request.httpBody == nil)
+        precondition(request.value(forHTTPHeaderField: "Authorization")?.hasPrefix("Bearer github_pat_mock_only_") == true)
+        urls.append(url.absoluteString)
+        let json: Any
+        var status = 200
+        switch url.path {
+        case "/user/repos":
+            if URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "page" })?.value == "1" {
+                // Simulate multiple pages and exclude archived, non-admin and inaccessible public metadata.
+                json = [
+                    repo(7,"example/demo"), repo(8,"example/public","public"),
+                    repo(9,"example/unselected","public"), repo(10,"example/archived", archived: true),
+                    repo(11,"other/no-admin", admin: false)
+                ] + (0..<95).map { repo(100+$0,"example/archived-\($0)", archived: true) }
+            } else {
+                json = [repo(12,"example/z-last"), repo(7,"example/demo")]
+            }
+        case "/repos/example/demo/actions/permissions", "/repos/example/public/actions/permissions", "/repos/example/z-last/actions/permissions":
+            json = ["enabled": false] // even a repo with disabled Actions can have admin access
+        case "/repos/example/unselected/actions/permissions":
+            status = 403; json = ["message": "Resource not accessible by personal access token"]
+        case "/repos/example/demo": json = repo(7,"example/demo")
+        case "/repos/example/demo/actions/runs":
+            json = ["workflow_runs": [
+                ["id": 103, "name":"Build", "display_title":"Running", "run_number": 3,
+                 "run_attempt": 2, "head_branch":"beta", "status":"in_progress",
+                 "created_at":"2026-12-22T20:01:00Z", "run_started_at":"2026-12-22T20:01:10Z", "updated_at":"2026-12-22T20:01:30Z"],
+                ["id": 101, "name":"Build", "display_title":"Succeeded", "status":"completed",
+                 "conclusion":"success", "created_at":"2026-12-22T19:00:00Z",
+                 "run_started_at":"2026-12-22T19:00:10Z", "updated_at":"2026-12-22T19:01:15Z"],
+                ["id": 104, "name":"Build", "status":"queued", "created_at":"2026-12-22T20:02:00Z"],
+                ["id": 100, "name":"Old", "status":"completed", "conclusion":"failure", "created_at":"2026-12-21T20:00:00Z"]
+            ]]
+        default: throw TestFailure.expectedFailure
+        }
+        let bytes = try JSONSerialization.data(withJSONObject: json)
+        return (bytes, HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!)
+    }
+}
+
 @main
 struct Tests {
     static func main() async throws {
@@ -77,6 +128,39 @@ struct Tests {
         precondition(confirmed.visibility == "public")
         let afterTimeout = await tape.recorded()
         precondition(afterTimeout.suffix(3).map { $0.0 } == ["GET", "PATCH", "GET"])
+        let reader = ReadOnlyTape()
+        let readAPI = GitHub { try await reader.respond($0) }
+        let available = try await readAPI.availableRepositories(token: token)
+        precondition(available.map(\.id) == [7, 8, 12])
+        let runs = try await readAPI.recentRuns(repo: repo, token: token)
+        precondition(runs.map(\.id) == [104, 103, 101])
+        precondition(runs.map(\.state) == [.queued, .running, .success])
+        let now = ISO8601DateFormatter().date(from: "2026-12-22T20:03:00Z")!
+        precondition(runs[0].duration(at: now) == "Ожидание 1 мин 0 с")
+        precondition(runs[1].duration(at: now) == "1 мин 50 с")
+        precondition(runs[2].duration(at: now) == "1 мин 5 с")
+        precondition(runs[2].link(repo: repo)?.absoluteString == "https://github.com/example/demo/actions/runs/101")
+        let requests = await reader.recorded()
+        precondition(requests.filter { $0.contains("/actions/permissions") }.count == 4)
+        precondition(requests.contains { $0.contains("page=2") })
+        precondition(requests.contains { $0.contains("actions/runs?per_page=3") })
+
+        let denied = GitHub { req in
+            if req.url!.path.hasSuffix("/actions/runs") {
+                return (Data(), HTTPURLResponse(url: req.url!, statusCode: 403, httpVersion: nil, headerFields: nil)!)
+            }
+            return try await reader.respond(req)
+        }
+        do { _ = try await denied.recentRuns(repo: repo, token: token); throw TestFailure.expectedFailure }
+        catch RepoError.actions(403) { }
+        let beforeWrongIdentity = await reader.recorded().count
+        do {
+            _ = try await readAPI.recentRuns(repo: SavedRepo(id: 99, name: "example/demo"), token: token)
+            throw TestFailure.expectedFailure
+        } catch RepoError.changed { }
+        let afterWrongIdentity = await reader.recorded().count
+        precondition(afterWrongIdentity == beforeWrongIdentity + 1)
+        print("PASS: exact token-filtered repository discovery, pagination, GET-only Actions history, ordering, live duration, status, missing permissions and identity checks.")
         print("PASS: URL validation, open, close, stale state, changed repository identity, no write retry after a timeout.")
     }
 }
