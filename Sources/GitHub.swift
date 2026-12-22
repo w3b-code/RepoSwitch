@@ -41,6 +41,33 @@ enum ActionState: String, Sendable, Equatable {
     }
 }
 
+struct RunJobTiming: Sendable {
+    let start: Date?
+    let end: Date?
+}
+
+private struct GitHubJob: Decodable, Sendable {
+    struct Step: Decodable, Sendable { let status: String; let conclusion: String?; let started_at: Date? }
+    let status: String
+    let conclusion: String?
+    let started_at: Date?
+    let completed_at: Date?
+    let runner_id: Int64?
+    let steps: [Step]?
+
+    var actuallyStarted: Bool {
+        guard started_at != nil, conclusion != "skipped" else { return false }
+        // GitHub sometimes fills started_at with created_at while a job is still
+        // queued (including a cancelled allocation). A real runner or executed
+        // steps distinguish those from actual execution.
+        if status == "in_progress" { return true }
+        guard status == "completed" else { return false }
+        return (runner_id ?? 0) > 0 || (steps?.contains { $0.started_at != nil && $0.conclusion != "skipped" && ($0.status == "completed" || $0.status == "in_progress") } ?? false)
+    }
+}
+
+private struct JobsEnvelope: Decodable { let jobs: [GitHubJob] }
+
 struct GitHubRun: Decodable, Identifiable, Sendable {
     let id: Int64
     let name: String?
@@ -53,6 +80,11 @@ struct GitHubRun: Decodable, Identifiable, Sendable {
     let created_at: Date
     let run_started_at: Date?
     let updated_at: Date?
+    var jobTiming: RunJobTiming? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, display_title, run_number, run_attempt, head_branch, status, conclusion, created_at, run_started_at, updated_at
+    }
 
     var title: String { display_title.flatMap { $0.isEmpty ? nil : $0 } ?? name ?? "Сборка" }
     var state: ActionState {
@@ -75,19 +107,38 @@ struct GitHubRun: Decodable, Identifiable, Sendable {
         }
     }
 
-    var start: Date { state == .queued ? created_at : (run_started_at ?? created_at) }
+    var queueStart: Date { run_started_at ?? created_at }
+
+    var start: Date? {
+        if state == .queued { return queueStart }
+        return jobTiming?.start
+    }
+
     var startLabel: String {
         if state == .queued { return "В очереди с" }
-        return run_started_at == nil ? "Создано" : "Начало"
+        return "Начало"
     }
+
     func duration(at now: Date) -> String {
-        let end: Date?
-        if status == "completed" { end = updated_at } else { end = now }
-        guard let end, end >= start else { return "—" }
-        let seconds = Int(end.timeIntervalSince(start))
+        let start: Date
+        let end: Date
+        let isWaiting = state == .queued
+        if isWaiting { start = queueStart; end = now }
+        else {
+            guard let timing = jobTiming else { return "—" }
+            guard let actualStart = timing.start else {
+                return status == "completed" ? "Не запускалась" : "Ожидает запуска"
+            }
+            start = actualStart
+            if status == "completed" {
+                guard let actualEnd = timing.end else { return "—" }
+                end = actualEnd
+            } else { end = now }
+        }
+        let seconds = max(0, Int(end.timeIntervalSince(start)))
         let h = seconds / 3600, m = (seconds % 3600) / 60, sec = seconds % 60
-        let formatted = h > 0 ? "\(h) ч \(m) мин" : m > 0 ? "\(m) мин \(sec) с" : "\(sec) с"
-        return state == .queued ? "Ожидание \(formatted)" : formatted
+        let formatted = h > 0 ? "\(h) ч \(m) мин \(sec) с" : m > 0 ? "\(m) мин \(sec) с" : "\(sec) с"
+        return isWaiting ? "Ожидание \(formatted)" : formatted
     }
     func link(repo: SavedRepo) -> URL? {
         guard id > 0, let name = try? GitHub.name(repo.name) else { return nil }
@@ -257,7 +308,7 @@ struct GitHub: Sendable {
         }
     }
 
-    func recentRuns(repo: SavedRepo, token: String) async throws -> [GitHubRun] {
+    func recentRuns(repo: SavedRepo, token: String, previous: [GitHubRun] = []) async throws -> [GitHubRun] {
         // Identity check prevents a transferred or recreated name from showing another repo's history.
         _ = try await read(repo: repo, token: token)
         let name = try Self.name(repo.name)
@@ -276,7 +327,62 @@ struct GitHub: Sendable {
             $0.created_at == $1.created_at ? $0.id > $1.id : $0.created_at > $1.created_at
         }
         var seen = Set<Int64>()
-        return Array(sorted.filter { seen.insert($0.id).inserted }.prefix(3))
+        var result = Array(sorted.filter { seen.insert($0.id).inserted }.prefix(3))
+        for index in result.indices {
+            try Task.checkCancellation()
+            var run = result[index]
+            // Queue timestamps are provisional. Do not query or tell the user
+            // that a queued job has started, even if API has a placeholder date.
+            guard run.state != .queued else { continue }
+            let old = previous.first { $0.id == run.id && $0.run_attempt == run.run_attempt }
+            // Final timings are immutable for this attempt while its metadata is unchanged.
+            if run.status == "completed", old?.status == "completed", old?.updated_at == run.updated_at,
+               let timing = old?.jobTiming {
+                run.jobTiming = timing
+            } else {
+                do {
+                    run.jobTiming = try await jobTiming(repoName: name, run: run, token: token)
+                } catch {
+                    try Task.checkCancellation()
+                    // An unavailable Jobs endpoint is not a reason to fake a start
+                    // from run_started_at. Preserve only a verified active start
+                    // from the same attempt, never an old completed end.
+                    if run.status == "in_progress", let prior = old?.jobTiming?.start {
+                        run.jobTiming = RunJobTiming(start: prior, end: nil)
+                    }
+                }
+            }
+            result[index] = run
+        }
+        return result
+    }
+
+    private func jobTiming(repoName: String, run: GitHubRun, token: String) async throws -> RunJobTiming {
+        guard run.id > 0 else { throw RepoError.unclear }
+        let root = "repos/\(repoName)/actions/runs/\(run.id)"
+        let path: String
+        if let attempt = run.run_attempt, attempt > 0 { path = root + "/attempts/\(attempt)/jobs" }
+        else { path = root + "/jobs" }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        var jobs: [GitHubJob] = []
+        for page in 1...100 {
+            try Task.checkCancellation()
+            let request = try authorizedRequest(path: path + "?per_page=100&page=\(page)", token: token)
+            let (data, response) = try await transport(request)
+            guard let http = response as? HTTPURLResponse else { throw RepoError.unclear }
+            guard (200...299).contains(http.statusCode) else { throw RepoError.actions(http.statusCode) }
+            let batch = try decoder.decode(JobsEnvelope.self, from: data).jobs
+            jobs.append(contentsOf: batch)
+            if batch.count < 100 { break }
+            if page == 100 { throw RepoError.unclear }
+        }
+        let started = jobs.filter(\.actuallyStarted)
+        let start = started.compactMap(\.started_at).min()
+        let end = run.status == "completed" && started.allSatisfy({ $0.completed_at != nil })
+            ? started.compactMap(\.completed_at).max() : nil
+        if let start, let end, end < start { throw RepoError.unclear }
+        return RunJobTiming(start: start, end: end)
     }
 
     func set(repo: SavedRepo, expected: String, target: String, token: String) async throws -> GitHubRepo {

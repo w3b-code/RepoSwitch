@@ -73,9 +73,24 @@ private actor ReadOnlyTape {
                  "created_at":"2026-12-22T20:01:00Z", "run_started_at":"2026-12-22T20:01:10Z", "updated_at":"2026-12-22T20:01:30Z"],
                 ["id": 101, "name":"Build", "display_title":"Succeeded", "status":"completed",
                  "conclusion":"success", "created_at":"2026-12-22T19:00:00Z",
-                 "run_started_at":"2026-12-22T19:00:10Z", "updated_at":"2026-12-22T19:01:15Z"],
+                 "run_started_at":"2026-12-22T19:00:00Z", "updated_at":"2026-12-22T19:11:08Z"],
                 ["id": 104, "name":"Build", "status":"queued", "created_at":"2026-12-22T20:02:00Z"],
                 ["id": 100, "name":"Old", "status":"completed", "conclusion":"failure", "created_at":"2026-12-21T20:00:00Z"]
+            ]]
+        case "/repos/example/demo/actions/runs/103/attempts/2/jobs":
+            // Run was created/queued much earlier. Latest attempt has actual job start.
+            json = ["jobs": [
+                ["status":"in_progress","started_at":"2026-12-22T20:02:30Z","runner_id":99],
+                ["status":"queued","started_at":"2026-12-22T20:01:00Z","runner_id":0],
+                ["status":"completed","conclusion":"skipped","started_at":"2026-12-22T20:01:05Z","runner_id":0]
+            ]]
+        case "/repos/example/demo/actions/runs/101/jobs":
+            // Ten minutes in queue must not count in a completed build.
+            json = ["jobs": [
+                ["status":"completed","conclusion":"success","started_at":"2026-12-22T19:10:00Z",
+                 "completed_at":"2026-12-22T19:11:05Z","runner_id":81],
+                ["status":"completed","conclusion":"cancelled","started_at":"2026-12-22T19:00:00Z",
+                 "completed_at":"2026-12-22T19:15:00Z","runner_id":0,"steps":[]]
             ]]
         default: throw TestFailure.expectedFailure
         }
@@ -137,8 +152,16 @@ struct Tests {
         precondition(runs.map(\.state) == [.queued, .running, .success])
         let now = ISO8601DateFormatter().date(from: "2026-12-22T20:03:00Z")!
         precondition(runs[0].duration(at: now) == "Ожидание 1 мин 0 с")
-        precondition(runs[1].duration(at: now) == "1 мин 50 с")
+        precondition(runs[1].duration(at: now) == "30 с")
         precondition(runs[2].duration(at: now) == "1 мин 5 с")
+        precondition(runs[1].start == ISO8601DateFormatter().date(from: "2026-12-22T20:02:30Z"))
+        precondition(runs[2].start == ISO8601DateFormatter().date(from: "2026-12-22T19:10:00Z"))
+        let beforeRefresh = await reader.recorded().count
+        let again = try await readAPI.recentRuns(repo: repo, token: token, previous: runs)
+        let refreshCalls = Array((await reader.recorded()).dropFirst(beforeRefresh))
+        precondition(again[2].duration(at: now.addingTimeInterval(600)) == "1 мин 5 с")
+        precondition(refreshCalls.contains { $0.contains("/103/attempts/2/jobs") })
+        precondition(!refreshCalls.contains { $0.contains("/101/jobs") })
         precondition(runs[2].link(repo: repo)?.absoluteString == "https://github.com/example/demo/actions/runs/101")
         let requests = await reader.recorded()
         precondition(requests.filter { $0.contains("/actions/permissions") }.count == 4)
@@ -160,6 +183,25 @@ struct Tests {
         } catch RepoError.changed { }
         let afterWrongIdentity = await reader.recorded().count
         precondition(afterWrongIdentity == beforeWrongIdentity + 1)
+        let withoutJobs = GitHub { req in
+            if req.url!.path.hasSuffix("/jobs") {
+                return (Data(), HTTPURLResponse(url: req.url!, statusCode: 403, httpVersion: nil, headerFields: nil)!)
+            }
+            return try await reader.respond(req)
+        }
+        let cannotTime = try await withoutJobs.recentRuns(repo: repo, token: token)
+        precondition(cannotTime[1].start == nil && cannotTime[1].duration(at: now) == "—")
+        precondition(cannotTime[2].start == nil && cannotTime[2].duration(at: now) == "—")
+        let neverStarted = GitHub { req in
+            if req.url!.path.hasSuffix("/jobs") {
+                let body = #"{"jobs":[{"status":"completed","conclusion":"cancelled","started_at":"2026-12-22T19:00:00Z","completed_at":"2026-12-22T19:15:03Z","runner_id":0,"steps":[]}]}"#
+                return (Data(body.utf8), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+            return try await reader.respond(req)
+        }
+        let cancelledAllocation = try await neverStarted.recentRuns(repo: repo, token: token)
+        precondition(cancelledAllocation[2].start == nil && cancelledAllocation[2].duration(at: now) == "Не запускалась")
+        print("PASS: actual job timestamps exclude queue time, active and completed durations, skipped/cancelled placeholders, latest attempt, caching, absent timing.")
         print("PASS: exact token-filtered repository discovery, pagination, GET-only Actions history, ordering, live duration, status, missing permissions and identity checks.")
         print("PASS: URL validation, open, close, stale state, changed repository identity, no write retry after a timeout.")
     }

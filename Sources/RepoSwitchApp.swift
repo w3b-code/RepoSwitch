@@ -172,7 +172,7 @@ final class Repos: ObservableObject {
         runErrors[repo.id] = nil
         defer { if version == tokenVersion { runLoading.remove(repo.id) } }
         do {
-            let result = try await api.recentRuns(repo: repo, token: token())
+            let result = try await api.recentRuns(repo: repo, token: token(), previous: runs[repo.id] ?? [])
             guard tokenVersion == version, entries.contains(repo), !Task.isCancelled else { return }
             runs[repo.id] = result
             runRefreshed[repo.id] = Date()
@@ -646,7 +646,7 @@ private struct ActionRunRow: View {
                             .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 5))
                     }
                 }
-                Label("\(run.startLabel): \(run.start.formatted(date: .abbreviated, time: .standard))", systemImage: "calendar")
+                Label("\(run.startLabel): \(run.start?.formatted(date: .abbreviated, time: .standard) ?? "—")", systemImage: "calendar")
                     .font(.caption2).foregroundStyle(.secondary)
                 TimelineView(.periodic(from: .now, by: 1)) { context in
                     Label(run.duration(at: context.date), systemImage: "stopwatch")
