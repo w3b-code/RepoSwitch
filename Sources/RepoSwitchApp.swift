@@ -110,9 +110,11 @@ struct ContentView: View {
             }
         }
         .background(FilesAnchor(presenter: files))
-        .task(id: model.pendingExportID) {
-            guard let id = model.pendingExportID, let file = model.takeExportForPresentation(id: id) else { return }
-            files.export(file) { [weak model] result in model?.finishExport(id: id, result: result) }
+        .task(id: model.pendingFolderID) {
+            guard let id = model.pendingFolderID, model.takeFolderRequest(id: id) else { return }
+            files.chooseFolder(forDownload: true) { [weak model] result in
+                model?.receivedDownloadFolder(id: id, result: result)
+            }
         }
     }
 
@@ -638,7 +640,10 @@ struct ContentView: View {
             .disabled(model.downloadBusy || files.presenting)
             if model.downloadDestination != .askEveryTime {
                 Button {
-                    files.chooseFolder(completion: model.receivedFolder)
+                    guard let id = model.beginFixedFolderSelection() else { return }
+                    files.chooseFolder { [weak model] result in
+                        model?.receivedFolder(id: id, result: result)
+                    }
                 } label: {
                     HStack {
                         Image(systemName: "folder").foregroundStyle(Color.accentColor)
@@ -658,6 +663,9 @@ struct ContentView: View {
                 .accessibilityLabel("Папка загрузок")
                 .accessibilityValue(model.downloadDestination.label)
                 .disabled(model.downloadBusy || files.presenting)
+            } else {
+                Text("Перед скачиванием выберите папку в «Файлах» и нажмите «Открыть». Файл сразу сохранится туда.")
+                    .font(.footnote).foregroundStyle(.secondary)
             }
             if let error = model.selectionError ?? model.downloadFolderProblem {
                 Text(error).font(.footnote).foregroundStyle(.red)
@@ -821,7 +829,7 @@ private struct TransferBar: View {
             HStack(spacing: 10) {
                 Group {
                     switch status.phase {
-                    case .loading, .saving, .exporting:
+                    case .loading, .saving, .choosingFolder:
                         if status.progress == nil { ProgressView() }
                         else { Image(systemName: "arrow.down.circle.fill").foregroundStyle(Color.accentColor) }
                     case .finished: Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
@@ -893,6 +901,13 @@ extension Repos {
                 return (Data(body.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
             }, downloadTransport: { request, progress in
                 guard let url = request.url, ["/repos/fixture/demo/releases/assets/12","/repos/fixture/demo/releases/assets/13"].contains(url.path) else { throw RepoError.unclear }
+                // This is a simulator-only synthetic transport. Mark actual
+                // byte-fetch calls so CI proves a cancelled folder choice
+                // did not download even a temporary file.
+                if let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
+                    try FileManager.default.createDirectory(at: caches, withIntermediateDirectories: true)
+                    try Data([1]).write(to: caches.appendingPathComponent("RepoSwitch-FixtureFetch-" + url.lastPathComponent))
+                }
                 let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
                 try Data("hello".utf8).write(to: file)
                 progress(5, 5)

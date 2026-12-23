@@ -297,7 +297,16 @@ struct Tests {
         let suite = "RepoSwitch.test." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
-        let model = Repos(api: api, defaults: defaults, readToken: { token }, documents: root)
+        var accessBegins = 0, accessEnds = 0, allowFolderAccess = true
+        var pickAccess = SharedFolderAccess.live
+        pickAccess.begin = { _ in
+            accessBegins += 1
+            return allowFolderAccess
+        }
+        pickAccess.end = { _ in accessEnds += 1 }
+        pickAccess.acceptsImplicitGrant = false
+        let model = Repos(api: api, defaults: defaults, readToken: { token }, documents: root,
+                          folderAccess: pickAccess)
         model.entries = [repo]
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         await model.selectDownloadFolder(.success(root))
@@ -335,74 +344,112 @@ struct Tests {
             throw TestFailure.expectedFailure
         } catch RepoError.downloadFolderAccess { }
         try FileManager.default.removeItem(at: local)
+        // Preserve the actual prior fixed directory across arbitrary
+        // one-shot saves. The selected folder must not become a bookmark.
+        let priorFixed = root.appendingPathComponent("FixedBeforeAsk", isDirectory: true)
+        try FileManager.default.createDirectory(at: priorFixed, withIntermediateDirectories: false)
+        let priorMode = model.downloadDestination
+        guard let fixedID = model.beginFixedFolderSelection() else { throw TestFailure.expectedFailure }
+        precondition(model.checkingFolder && model.downloadBusy)
+        precondition(model.beginFixedFolderSelection() == nil)
         model.useBuiltInDestination(.askEveryTime)
-        let exportModel = Repos(api: api, defaults: defaults, readToken: { token }, documents: root)
-        precondition(exportModel.downloadDestination == .askEveryTime)
+        precondition(model.downloadDestination == priorMode)
+        model.receivedFolder(id: UUID(), result: .failure(CocoaError(.userCancelled)))
+        precondition(model.checkingFolder)
+        model.receivedFolder(id: fixedID, result: .success(priorFixed))
+        model.receivedFolder(id: fixedID, result: .failure(CocoaError(.userCancelled)))
+        await model.waitForFolderSelection()
+        precondition(model.downloadDestination == .local(["FixedBeforeAsk"]) && !model.checkingFolder)
+        guard let cancelFixed = model.beginFixedFolderSelection() else { throw TestFailure.expectedFailure }
+        model.receivedFolder(id: cancelFixed, result: .failure(CocoaError(.userCancelled)))
+        await model.waitForFolderSelection()
+        precondition(model.downloadDestination == .local(["FixedBeforeAsk"]) && !model.checkingFolder)
+        guard let invalidFixed = model.beginFixedFolderSelection() else { throw TestFailure.expectedFailure }
+        model.receivedFolder(id: invalidFixed, result: .success(URL(string: "https://example.com/invalid")!))
+        await model.waitForFolderSelection()
+        precondition(model.downloadDestination == .local(["FixedBeforeAsk"]) && model.selectionError != nil)
+        model.useBuiltInDestination(.askEveryTime)
+        let reopenedAsk = Repos(api: api, defaults: defaults, readToken: { token }, documents: root)
+        precondition(reopenedAsk.downloadDestination == .askEveryTime)
         await tape.configure("inline")
         await model.refreshReleases(repo)
         let key = ReleaseKey(repositoryID: repo.id, releaseID: 55)
         guard let release = model.releases[repo.id]?.releases.last,
               let file = model.releaseFiles[key]?.first else { throw TestFailure.expectedFailure }
-        model.downloadReleaseAsset(file, repo: repo, release: release)
-        precondition(model.isDownloading(repo, .asset(file.id)))
-        model.prepareDownloads(repo: repo, runID: 99)
-        precondition(model.isDownloading(repo, .asset(file.id)) && model.downloadChoice == nil)
-        await model.waitForDownload()
-        guard let id = model.pendingExportID, let saved = model.takeExportForPresentation(id: id) else {
-            throw TestFailure.expectedFailure
-        }
-        let bytes = try Data(contentsOf: saved)
+        let bytes = Data("asset".utf8)
         let defaultCopy = root.appendingPathComponent("Downloads/app.ipa")
-        precondition(bytes == Data("asset".utf8) && saved.lastPathComponent == "app.ipa")
-        precondition(model.downloadBusy && !FileManager.default.fileExists(atPath: defaultCopy.path))
-        precondition(model.takeExportForPresentation(id: id) == nil)
-        model.finishExport(id: UUID(), result: .failure(CocoaError(.userCancelled)))
-        precondition(model.pendingExportID == id)
-        model.finishExport(id: id, result: .failure(CocoaError(.userCancelled)))
-        precondition(model.pendingExportID == nil && !model.downloadBusy && !FileManager.default.fileExists(atPath: saved.path))
-        let cancelledMessage = model.download?.message
-        model.finishExport(id: id, result: .success(defaultCopy))
-        precondition(model.download?.message == cancelledMessage && !FileManager.default.fileExists(atPath: defaultCopy.path))
-        let userFolder = root.deletingLastPathComponent().appendingPathComponent("Export-" + UUID().uuidString)
+        let userFolder = root.deletingLastPathComponent().appendingPathComponent("Ask-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: userFolder, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: userFolder) }
         let final = userFolder.appendingPathComponent("app.ipa")
-        for outcome in 0...2 {
+        let before = (await tape.requests()).count
+
+        // Cancel or unconfirmed dismissal must not even call the byte
+        // transport. Reject old callbacks and conflicting download requests.
+        let cancellationErrors: [Error] = [CocoaError(.userCancelled), FilesPickerFailure.dismissedWithoutResult]
+        for error in cancellationErrors {
+            model.downloadReleaseAsset(file, repo: repo, release: release)
+            precondition(model.isDownloading(repo, .asset(file.id)))
+            model.prepareDownloads(repo: repo, runID: 99)
+            precondition(model.downloadChoice == nil)
+            await model.waitForDownload()
+            guard let id = model.pendingFolderID else { throw TestFailure.expectedFailure }
+            precondition(model.takeFolderRequest(id: id))
+            precondition(!model.takeFolderRequest(id: id))
+            let awaiting = (await tape.requests()).count
+            precondition(awaiting == before)
+            model.receivedDownloadFolder(id: UUID(), result: .success(userFolder))
+            precondition(model.pendingFolderID == id)
+            model.receivedDownloadFolder(id: id, result: .failure(error))
+            precondition(model.pendingFolderID == nil && !model.downloadBusy)
+            let cancelledMessage = model.download?.message
+            model.receivedDownloadFolder(id: id, result: .success(userFolder))
+            await model.waitForDownload()
+            let afterCancel = (await tape.requests()).count
+            precondition(afterCancel == before && model.download?.message == cancelledMessage)
+            precondition(!FileManager.default.fileExists(atPath: final.path))
+        }
+
+        // If the user-selected directory is inaccessible, fail before any
+        // bytes are downloaded; never fall back to app Documents.
+        allowFolderAccess = false
+        model.downloadReleaseAsset(file, repo: repo, release: release)
+        await model.waitForDownload()
+        guard let denied = model.pendingFolderID, model.takeFolderRequest(id: denied) else { throw TestFailure.expectedFailure }
+        model.receivedDownloadFolder(id: denied, result: .success(userFolder))
+        await model.waitForDownload()
+        let afterDenied = (await tape.requests()).count
+        precondition(afterDenied == before && !model.downloadBusy && accessBegins == 1 && accessEnds == 0)
+        allowFolderAccess = true
+
+        // Two separate real direct copies retain the filename and suffix
+        // collisions without overwriting. Each grant ends once.
+        for n in 1...2 {
             model.downloadReleaseAsset(file, repo: repo, release: release)
             await model.waitForDownload()
-            guard let next = model.pendingExportID, let staged = model.takeExportForPresentation(id: next) else {
+            guard let id = model.pendingFolderID, model.takeFolderRequest(id: id) else {
                 throw TestFailure.expectedFailure
             }
-            if outcome == 0 {
-                try FileManager.default.copyItem(at: staged, to: final) // emulate Files' actual export
-                model.finishExport(id: next, result: .success(final))
-                guard case .finished(nil)? = model.download?.phase else { throw TestFailure.expectedFailure }
-            } else {
-                let error: Error
-                if outcome == 1 { error = TestFailure.expectedFailure }
-                else { error = FilesPickerFailure.dismissedWithoutResult }
-                model.finishExport(id: next, result: .failure(error))
-                guard case .failed? = model.download?.phase else { throw TestFailure.expectedFailure }
-                if outcome == 2 {
-                    let message = model.download?.message
-                    precondition(message?.contains("без подтверждения") == true)
-                    model.finishExport(id: next, result: .success(final))
-                    precondition(model.download?.message == message)
-                }
-            }
-            let finalBytes = try Data(contentsOf: final)
-            precondition(finalBytes == bytes && !FileManager.default.fileExists(atPath: staged.path))
-            precondition(!model.downloadBusy && !FileManager.default.fileExists(atPath: defaultCopy.path))
+            model.receivedDownloadFolder(id: id, result: .success(userFolder))
+            await model.waitForDownload()
+            guard case .finished(nil)? = model.download?.phase else { throw TestFailure.expectedFailure }
+            let name = n == 1 ? "app.ipa" : "app (2).ipa"
+            let data = try Data(contentsOf: userFolder.appendingPathComponent(name))
+            precondition(data == bytes && !model.downloadBusy && !FileManager.default.fileExists(atPath: defaultCopy.path))
+            precondition(model.downloadDestination == .askEveryTime && accessBegins == n + 1 && accessEnds == n)
         }
-        // Root -> Ask -> fixed must restore the prior directory, not overwrite it.
-        await model.selectDownloadFolder(.success(root))
-        model.useBuiltInDestination(.askEveryTime)
+        let afterSave = (await tape.requests()).count
+        precondition(afterSave == before + 2)
+        let storedAgain = Repos(api: api, defaults: defaults, readToken: { token }, documents: root)
+        precondition(storedAgain.downloadDestination == .askEveryTime)
+        storedAgain.useFixedDestination()
+        precondition(storedAgain.downloadDestination == .local(["FixedBeforeAsk"]))
         model.useFixedDestination()
-        precondition(model.downloadDestination == .appRoot)
+        precondition(model.downloadDestination == .local(["FixedBeforeAsk"]))
         model.useBuiltInDestination(.appFolder)
         model.dismissDownload()
         precondition(model.download == nil)
-        print("PASS: named private export, one final file, cancel/error cleanup, single-use callbacks, fixed folder restoration.")
+        print("PASS: ask mode chooses first, zero fetch on cancel/denial, one-shot balanced grants, collision-safe direct copy, prior fixed folder preserved.")
         await tape.configure("normal")
         await model.refreshReleases(repo, force: true)
         precondition(model.releaseFiles[key] == nil)

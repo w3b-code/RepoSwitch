@@ -44,7 +44,7 @@ enum DownloadDestination: Equatable, Sendable {
 
     var label: String {
         switch self {
-        case .askEveryTime: return "Место выбирается в «Файлах» при каждом скачивании"
+        case .askEveryTime: return "Папка выбирается в «Файлах» перед каждым скачиванием"
         case .local(let parts): return "RepoSwitch → " + parts.joined(separator: " → ")
         case .appRoot: return "Файлы → На iPhone → RepoSwitch"
         case .appFolder: return "Файлы → На iPhone → RepoSwitch → Downloads"
@@ -132,36 +132,7 @@ enum DownloadDestination: Equatable, Sendable {
             throw RepoError.downloadFolderAccess
         case .selected(let folder):
             return try access.withFolder(folder.bookmark) { url in
-                guard GitHub.safeFilename(name) else { throw RepoError.downloadInvalid }
-                let location = try SharedFolderAccess.inspect(url)
-                let nsName = name as NSString
-                let stem = nsName.deletingPathExtension, ext = nsName.pathExtension
-                let fm = FileManager.default
-                for n in 1...10000 {
-                    let filename = n == 1 ? name : "\(stem) (\(n))" + (ext.isEmpty ? "" : ".\(ext)")
-                    let target = url.appendingPathComponent(filename, isDirectory: false)
-                    var coordinatorError: NSError?
-                    var result: Result<URL?, Error>?
-                    NSFileCoordinator().coordinate(writingItemAt: target, options: [], error: &coordinatorError) { coordinatedURL in
-                        result = Result {
-                            // copyItem does not replace existing entries. No provider-side
-                            // hidden file, cross-volume rename or directory creation.
-                            if fm.fileExists(atPath: coordinatedURL.path) { return nil }
-                            do { try fm.copyItem(at: temporary, to: coordinatedURL) }
-                            catch let e as CocoaError where e.code == .fileWriteFileExists { return nil }
-                            return coordinatedURL
-                        }
-                    }
-                    guard coordinatorError == nil, let result else { throw FolderFailure.write }
-                    do {
-                        if let file = try result.get() {
-                            return SavedDownload(url: file, label: location, inAppFolder: false)
-                        }
-                    } catch let error as CocoaError where error.code == .fileWriteOutOfSpace {
-                        throw RepoError.downloadStorage
-                    } catch { throw FolderFailure.write }
-                }
-                throw RepoError.downloadStorage
+                try SharedFolderAccess.copyDownload(temporary: temporary, name: name, directory: url)
             }
         }
     }
@@ -250,6 +221,41 @@ struct SharedFolderAccess {
         } catch { throw FolderFailure.bookmark }
     }
 
+    /// One collision-safe write to an already granted directory. Used for
+    /// persistent bookmarks and for a one-time folder selected in Files.
+    static func copyDownload(temporary: URL, name: String, directory url: URL) throws -> SavedDownload {
+        guard GitHub.safeFilename(name) else { throw RepoError.downloadInvalid }
+        let location = try SharedFolderAccess.inspect(url)
+        let nsName = name as NSString
+        let stem = nsName.deletingPathExtension, ext = nsName.pathExtension
+        let fm = FileManager.default
+        for n in 1...10000 {
+            let filename = n == 1 ? name : "\(stem) (\(n))" + (ext.isEmpty ? "" : ".\(ext)")
+            let target = url.appendingPathComponent(filename, isDirectory: false)
+            var coordinatorError: NSError?
+            var result: Result<URL?, Error>?
+            NSFileCoordinator().coordinate(writingItemAt: target, options: [], error: &coordinatorError) { coordinatedURL in
+                result = Result {
+                    // copyItem does not replace existing entries. No provider-side
+                    // hidden file, cross-volume rename or directory creation.
+                    if fm.fileExists(atPath: coordinatedURL.path) { return nil }
+                    do { try fm.copyItem(at: temporary, to: coordinatedURL) }
+                    catch let e as CocoaError where e.code == .fileWriteFileExists { return nil }
+                    return coordinatedURL
+                }
+            }
+            guard coordinatorError == nil, let result else { throw FolderFailure.write }
+            do {
+                if let file = try result.get() {
+                    return SavedDownload(url: file, label: location, inAppFolder: false)
+                }
+            } catch let error as CocoaError where error.code == .fileWriteOutOfSpace {
+                throw RepoError.downloadStorage
+            } catch { throw FolderFailure.write }
+        }
+        throw RepoError.downloadStorage
+    }
+
     static func inspect(_ url: URL) throws -> String {
         var coordinationError: NSError?
         var result: Result<String, Error>?
@@ -276,44 +282,57 @@ struct SharedFolderAccess {
 }
 
 
-/// The only persistent file from an "ask every time" transfer is the URL
-/// exported by Files. Each export owns exactly one private temporary directory.
-final class PendingExport: @unchecked Sendable {
-    let file: URL
-    private let directory: URL
-    private static let stagingRoot: URL = {
+/// A folder chosen for one transfer. Acquire the original picker grant
+/// synchronously before returning to UIKit; keep it alive until the network
+/// download/write task finishes or is cancelled. Never save a bookmark or
+/// change the user's persistent download destination for this choice.
+final class PickedDownloadFolder: @unchecked Sendable {
+    let url: URL
+    private let access: SharedFolderAccess
+    private let lock = NSLock()
+    private var acquired: Bool
+
+    init(url: URL, access: SharedFolderAccess) throws {
+        guard url.isFileURL else { throw RepoError.downloadFolderAccess }
+        self.url = url
+        self.access = access
+        acquired = access.begin(url)
+        guard acquired || access.acceptsImplicitGrant else { throw RepoError.downloadFolderAccess }
+    }
+
+    func close() {
+        lock.lock()
+        let held = acquired
+        acquired = false
+        lock.unlock()
+        if held { access.end(url) }
+    }
+
+    deinit { close() }
+
+    func validate() throws {
+        _ = try SharedFolderAccess.inspect(url)
+    }
+
+    func save(temporary: URL, name: String) throws -> SavedDownload {
+        try SharedFolderAccess.copyDownload(temporary: temporary, name: name, directory: url)
+    }
+}
+
+/// Remove only staging left by older versions of RepoSwitch. The new
+/// ask-before-download flow never creates these export directories.
+enum LegacyExportCleanup {
+    private static let clean: Void = {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("RepoSwitch-PendingExports-v1", isDirectory: true)
-        // Runs just once per process: clean unfinished transfers from a terminated
-        // process, never those of another live scene. Only remove UUID entries.
         if let entries = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) {
             for entry in entries where UUID(uuidString: entry.lastPathComponent) != nil {
                 try? fm.removeItem(at: entry)
             }
         }
-        return root
     }()
-
-    static func prepareForLaunch() { _ = stagingRoot }
-
-    init(temporary: URL, name: String) throws {
-        guard GitHub.safeFilename(name) else { throw RepoError.downloadInvalid }
-        let fm = FileManager.default
-        directory = Self.stagingRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        file = directory.appendingPathComponent(name, isDirectory: false)
-        do {
-            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
-            try fm.moveItem(at: temporary, to: file)
-        } catch {
-            try? fm.removeItem(at: directory)
-            throw RepoError.downloadStorage
-        }
-    }
-
-    func discard() { try? FileManager.default.removeItem(at: directory) }
-    deinit { discard() }
+    static func prepareForLaunch() { _ = clean }
 }
-
 
 /// A missing UIKit delegate is never evidence that a file was successfully
 /// exported. Adaptive dismissal is evidence that presentation happened,

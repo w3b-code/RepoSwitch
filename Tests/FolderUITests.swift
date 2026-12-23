@@ -27,75 +27,49 @@ final class FolderUITests: XCTestCase {
         tap(app.buttons["release-55"])
     }
 
-    // iOS 26's remote Files hierarchy may expose Cancel as an Other in
-    // the host view, not as a button. It can cover the remote More item.
-    // In CI #20 on Xcode/iOS 26.2, both had the *same* 36x36 frame;
-    // see GitHub Actions job 158650814647, accessibility tree.
-    @MainActor private func cancelExport(_ app: XCUIApplication) {
+    /// Exercise actual Files folder selection, not the unreliable export
+    /// overlay. Cancel is semantic; if remote accessibility marks an overlay
+    /// non-hittable, tap the center of that specific element.
+    @MainActor private func cancelDownloadPicker(_ app: XCUIApplication) {
         let nav = app.navigationBars["FullDocumentManagerViewControllerNavigationBar"]
         let browse = app.otherElements["Browse View (Picker)"]
-        XCTAssertTrue(nav.waitForExistence(timeout: 45), "Expected actual Files native navigation")
-        XCTAssertTrue(browse.waitForExistence(timeout: 45), "Expected actual Files browser")
-        let labels = ["Cancel", "Close", "Dismiss", "Отменить", "Отмена", "Закрыть"]
-        let ids = ["CancelButton", "CloseButton", "DOCNavigationBarCancelButton"]
-        let matcher = NSPredicate(format: "label IN %@ OR identifier IN %@", labels, ids)
-        let candidates = [app.otherElements.matching(matcher).firstMatch,
+        XCTAssertTrue(nav.waitForExistence(timeout: 90))
+        XCTAssertTrue(browse.waitForExistence(timeout: 60))
+        let matcher = NSPredicate(format: "label IN %@ OR identifier IN %@",
+            ["Cancel", "Close", "Dismiss", "Отменить", "Отмена", "Закрыть"],
+            ["CancelButton", "CloseButton", "DOCNavigationBarCancelButton"])
+        let candidates = [nav.buttons.matching(matcher).firstMatch,
+                          app.otherElements.matching(matcher).firstMatch,
                           app.buttons.matching(matcher).firstMatch]
         for control in candidates {
-            // Accessibility hit testing can report false because the host
-            // Cancel overlays the embedded remote controller. A physical
-            // tap centered on the *matched control's* frame tests what the
-            // user can actually tap, without depending on isHittable/enabled.
             if control.exists, !control.frame.isEmpty {
-                print("Files cancel semantic target: type=\(control.elementType.rawValue), label=\(control.label), frame=\(control.frame)")
+                print("Files folder Cancel: type=\(control.elementType.rawValue), label=\(control.label), frame=\(control.frame)")
                 control.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
                 return
             }
         }
-        // Some simulator snapshots omit the host overlay entirely. Use
-        // the embedded More control as the geometric anchor only in the
-        // observed export toolbar layout. Never activate More directly.
-        // Success still requires the real Cancel delegate and zero files.
-        let overlap = nav.buttons["OverflowBarButtonItem"]
-        let save = nativeSaveControl(nav)
-        guard overlap.exists, save.exists, !overlap.frame.isEmpty, !save.frame.isEmpty else {
-            XCTFail("No cancel overlay or recognizable export toolbar: More=\(overlap.exists), Save=\(save.exists).")
-            return
-        }
-        let source = overlap.frame, saveFrame = save.frame
-        guard source.midX < saveFrame.midX,
-              abs(source.midY - saveFrame.midY) <= max(source.height, saveFrame.height),
-              nav.frame.intersects(source) else {
-            XCTFail("Unexpected Files toolbar geometry; will not tap: More=\(source), Save=\(saveFrame).")
-            return
-        }
-        print("Files cancel overlay absent in accessibility snapshot; using previously observed overlapping toolbar position: \(source)")
-        overlap.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        print("Native folder picker navigation: \(nav.buttons.allElementsBoundByIndex.map { $0.label })")
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = "Folder-cancel-control"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        XCTFail("No semantic Cancel control in actual Files folder picker.")
     }
 
-    @MainActor private func nativeSaveControl(_ nav: XCUIElement) -> XCUIElement {
-        nav.buttons.matching(NSPredicate(format: "label IN %@ OR identifier IN %@",
-            ["Save", "Сохранить"], ["SaveButton", "DOCSaveButton"])).firstMatch
-    }
-
-    @MainActor private func saveExport(_ app: XCUIApplication) {
+    @MainActor private func confirmDownloadFolder(_ app: XCUIApplication) {
         let nav = app.navigationBars["FullDocumentManagerViewControllerNavigationBar"]
-        let browse = app.otherElements["Browse View (Picker)"]
-        XCTAssertTrue(nav.waitForExistence(timeout: 45))
-        XCTAssertTrue(browse.waitForExistence(timeout: 45))
-        let control = nativeSaveControl(nav)
+        let open = nav.buttons.matching(NSPredicate(format: "label IN %@", ["Open", "Открыть"])).firstMatch
         let ready = XCTNSPredicateExpectation(predicate: NSPredicate(
-            format: "exists == true AND hittable == true AND enabled == true"), object: control)
-        let result = XCTWaiter.wait(for: [ready], timeout: 55)
-        guard result == .completed else {
-            print("Files Save exists=\(control.exists), enabled=\(control.exists && control.isEnabled)")
-            XCTFail("Files Save unavailable at the selected external destination.")
+            format: "exists == true AND hittable == true AND enabled == true"), object: open)
+        guard XCTWaiter.wait(for: [ready], timeout: 60) == .completed else {
+            print("Folder picker navigation: \(nav.buttons.allElementsBoundByIndex.map { $0.label })")
+            XCTFail("Files Open unavailable in selected external folder")
             return
         }
-        control.tap()
+        open.tap()
     }
 
-    @MainActor private func chooseExternalExportTarget(_ app: XCUIApplication) -> Bool {
+    @MainActor private func chooseAskDownloadTarget(_ app: XCUIApplication) -> Bool {
         let nav = app.navigationBars["FullDocumentManagerViewControllerNavigationBar"]
         let files = app.otherElements["Browse View (Picker)"]
         guard nav.waitForExistence(timeout: 90), files.waitForExistence(timeout: 60) else {
@@ -187,6 +161,11 @@ final class FolderUITests: XCTestCase {
         guard result == .completed else {
             let nav = app.navigationBars["FullDocumentManagerViewControllerNavigationBar"]
             print("After transfer action: statusExists=\(status.exists), status=\(status.exists ? status.label : "<absent>"), Files navigation=\(nav.exists)")
+            if nav.exists { print("Files navigation: \(nav.buttons.allElementsBoundByIndex.map { $0.label })") }
+            let attachment = XCTAttachment(screenshot: app.screenshot())
+            attachment.name = "Folder-transfer-failure"
+            attachment.lifetime = .keepAlways
+            add(attachment)
             XCTFail("No confirmed transfer callback: \(message).")
             return
         }
@@ -211,8 +190,8 @@ final class FolderUITests: XCTestCase {
     @MainActor func testAskCancelProducesNoFile() {
         let app = launchAskMode()
         tap(app.buttons["asset-13"])
-        cancelExport(app)
-        waitForStatus("Сохранение отменено", or: "«Файлы» закрылись без подтверждения", in: app)
+        cancelDownloadPicker(app)
+        waitForStatus("Скачивание отменено. Файл не загружался.", in: app)
         // The real Cancel button was tapped, native Files disappeared, and
         // the transfer must release the controls even if iOS omitted its
         // dismissal delegate. CI separately requires zero output files.
@@ -224,11 +203,15 @@ final class FolderUITests: XCTestCase {
     @MainActor func testAskSaveProducesOnlyOneExternalFile() {
         let app = launchAskMode()
         tap(app.buttons["asset-12"])
-        guard chooseExternalExportTarget(app) else { return }
-        saveExport(app)
-        waitForStatus("Сохранено в «Файлы»", in: app)
+        guard chooseAskDownloadTarget(app) else { return }
+        confirmDownloadFolder(app)
+        waitForStatus("Скачано · RepoSwitchSaveTest.txt", in: app)
+        waitForStatus("AskExportTarget", in: app)
+        // Ask must not turn its transient selection into a fixed destination.
+        tap(app.buttons["settings"])
+        XCTAssertFalse(app.buttons["pickFolder"].exists, "Mode must remain Ask after direct save")
         // The workflow checks both sandbox filesystems and the private staging
-        // directory after this real Files cancel/save (not a synthetic callback).
+        // directory after this real Files cancel/folder selection (not a synthetic callback).
     }
 
     @MainActor func testOpenFolderAndRestoreSelection() {

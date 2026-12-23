@@ -113,10 +113,32 @@ jobs:
               for name in RepoSwitchSaveTest.txt RepoSwitchCancelTest.txt; do
                 printf 'Fixture %s, final files in app Documents: ' "$name"
                 find "$app/Documents" -name "$name" -type f | wc -l
-                printf 'Fixture %s, remaining app-owned staging: ' "$name"
+                printf 'Fixture %s, final files in external fixture: ' "$name"
+                find "$fixture/Documents" -name "$name" -type f | wc -l
+                printf 'Fixture %s, remaining legacy app-owned staging: ' "$name"
                 find "$app/tmp/RepoSwitch-PendingExports-v1" -name "$name" -type f 2>/dev/null | wc -l || true
               done
             fi
+            # Only synthetic simulator data; no real user token, path or files.
+            mkdir -p "$RUNNER_TEMP/fixture-diagnostics"
+            if [ -n "$app" ]; then
+              for id in 12 13; do
+                if [ -f "$app/Library/Caches/RepoSwitch-FixtureFetch-$id" ]; then
+                  printf 'Fixture asset %s: byte transport called\n' "$id"
+                else
+                  printf 'Fixture asset %s: byte transport not called\n' "$id"
+                fi
+              done
+              trace="$app/Library/Caches/RepoSwitch-FilesFixture.log"
+              if [ -f "$trace" ]; then
+                cat "$trace"
+                cp "$trace" "$RUNNER_TEMP/fixture-diagnostics/lifecycle.log"
+              fi
+            fi
+            for result in "$RUNNER_TEMP"/test-build/Logs/Test/*.xcresult; do
+              [ -d "$result" ] || continue
+              xcrun xcresulttool export attachments --path "$result" --output-path "$RUNNER_TEMP/fixture-diagnostics" --only-failures || true
+            done
             exit 65
           fi
           app=$(xcrun simctl get_app_container "$device" io.reposwitch.mobile data)
@@ -126,7 +148,7 @@ jobs:
           app, helper = map(Path, sys.argv[1:])
           own = app / 'Documents'
           shared = helper / 'Documents' / 'ExternalFolderTest'
-          # One final output for the explicit Files export and one later,
+          # One final output for the one-shot selected folder and one later,
           # separate transfer straight to the persisted external directory.
           exported = helper / 'Documents' / 'AskExportTarget' / 'RepoSwitchSaveTest.txt'
           fixed = shared / 'RepoSwitchSaveTest.txt'
@@ -137,9 +159,19 @@ jobs:
           assert not list(own.rglob('RepoSwitchCancelTest*.txt'))
           assert not list((helper/'Documents').rglob('RepoSwitchCancelTest*.txt'))
           assert not list((app/'tmp/RepoSwitch-PendingExports-v1').glob('*'))
-          print('PASS: one file per save, zero on cancel, external bookmark after relaunch, no export staging left.')
+          assert (app/'Library/Caches/RepoSwitch-FixtureFetch-12').is_file()
+          assert not (app/'Library/Caches/RepoSwitch-FixtureFetch-13').exists(), 'cancelled choice must not fetch file bytes'
+          print('PASS: one file per save, no download on cancel, external bookmark after relaunch, no export staging left.')
           PY
       - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: RepoSwitch-fixture-diagnostics
+          path: ${{ runner.temp }}/fixture-diagnostics/
+          retention-days: 3
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: success()
         with:
           name: RepoSwitch-1.3.5-unsigned
           path: ${{ runner.temp }}/repo-output/RepoSwitch-1.3.5-unsigned.ipa
