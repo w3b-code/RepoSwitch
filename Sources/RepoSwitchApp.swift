@@ -1,4 +1,6 @@
 import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
 
 @main
 struct RepoSwitchApp: App {
@@ -37,10 +39,13 @@ final class Repos: ObservableObject {
     @Published private(set) var downloadingRepo: Int64?
     @Published private(set) var downloadMessages: [Int64: String] = [:]
     @Published private(set) var downloadedFiles: [Int64: URL] = [:]
+    @Published private(set) var downloadDestination: DownloadDestination
+    @Published private(set) var downloadFolderProblem: String?
     private let api = GitHub.live
     private let defaults = UserDefaults.standard
     private static let key = "favorite-repositories.v1"
     private static let locksKey = "repository-visibility-locks.v1"
+    private static let folderKey = "download-destination-bookmark.v1"
     private static let confirmedKey = "github-token-expiration-confirmed.v1"
     private static let manualKey = "github-token-expiration-manual.v1"
     private var tokenVersion = UUID()
@@ -50,6 +55,8 @@ final class Repos: ObservableObject {
         entries = UserDefaults.standard.data(forKey: Self.key)
             .flatMap { try? JSONDecoder().decode([SavedRepo].self, from: $0) } ?? []
         locks = RepoLocks.restore(UserDefaults.standard.data(forKey: Self.locksKey))
+        downloadDestination = DownloadDestination.restore(UserDefaults.standard.data(forKey: Self.folderKey))
+        if downloadDestination == .invalidBookmark { downloadFolderProblem = RepoError.downloadFolderAccess.errorDescription }
         hasToken = (try? Vault.get()) != nil
         if hasToken {
             confirmedExpiration = defaults.object(forKey: Self.confirmedKey) as? Date
@@ -130,7 +137,8 @@ final class Repos: ObservableObject {
         downloadChoice = nil
         downloadMessages = [:]
         downloadedFiles = [:]
-        downloadingRepo = nil
+        // Keep a pending transfer marked busy until its own task exits. This
+        // prevents swapping the folder mid-save after a token change.
     }
 
     func updateManualExpiration(_ date: Date?) {
@@ -233,6 +241,31 @@ final class Repos: ObservableObject {
         }
     }
 
+    func selectDownloadFolder(_ url: URL) {
+        guard downloadingRepo == nil, downloadChoice == nil else { return }
+        do {
+            let folder = try SharedFolderAccess.select(url)
+            defaults.set(try JSONEncoder().encode(folder), forKey: Self.folderKey)
+            downloadDestination = .selected(folder)
+            downloadFolderProblem = nil
+        } catch { downloadFolderProblem = Self.downloadError(error) }
+    }
+
+    func resetDownloadFolder() {
+        guard downloadingRepo == nil, downloadChoice == nil else { return }
+        defaults.removeObject(forKey: Self.folderKey)
+        downloadDestination = .appFolder
+        downloadFolderProblem = nil
+    }
+
+    private func recordDownloadError(_ error: Error, repo: SavedRepo) {
+        let message = Self.downloadError(error)
+        downloadMessages[repo.id] = message
+        if let problem = error as? RepoError, case .downloadFolderAccess = problem {
+            downloadFolderProblem = message
+        }
+    }
+
     // File listing is on demand independently of history and visibility.
     // A single downloadable file goes straight to Files; multiple files open
     // a selection sheet with the actual metadata.
@@ -242,7 +275,7 @@ final class Repos: ObservableObject {
         downloadingRepo = repo.id
         downloadMessages[repo.id] = nil
         downloadedFiles[repo.id] = nil
-        defer { if tokenVersion == version { downloadingRepo = nil } }
+        defer { downloadingRepo = nil }
         do {
             let key = try token()
             let assets: [DownloadAsset]
@@ -258,7 +291,7 @@ final class Repos: ObservableObject {
             }
         } catch {
             guard tokenVersion == version, entries.contains(repo), !Task.isCancelled else { return }
-            downloadMessages[repo.id] = Self.downloadError(error)
+            recordDownloadError(error, repo: repo)
         }
     }
 
@@ -271,16 +304,21 @@ final class Repos: ObservableObject {
         downloadingRepo = repo.id
         downloadMessages[repo.id] = nil
         downloadedFiles[repo.id] = nil
-        defer { if tokenVersion == version { downloadingRepo = nil } }
+        defer { downloadingRepo = nil }
         do {
             try await fetchFile(repo: repo, asset: asset, token: token(), version: version)
         } catch {
             guard version == tokenVersion, entries.contains(repo), !Task.isCancelled else { return }
-            downloadMessages[repo.id] = Self.downloadError(error)
+            recordDownloadError(error, repo: repo)
         }
     }
 
     private func fetchFile(repo: SavedRepo, asset: DownloadAsset, token: String, version: UUID) async throws {
+        let destination = downloadDestination
+        // Validate the bookmark before starting a large remote transfer.
+        try await Task.detached(priority: .utility) { try destination.validate() }.value
+        guard tokenVersion == version, entries.contains(repo), !Task.isCancelled else { return }
+        downloadFolderProblem = nil
         downloadMessages[repo.id] = "Скачивается \(asset.name)…"
         let temporary = try await api.download(repo: repo, asset: asset, token: token)
         defer { try? FileManager.default.removeItem(at: temporary) }
@@ -288,9 +326,16 @@ final class Repos: ObservableObject {
         guard let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
             throw RepoError.downloadStorage
         }
-        let saved = try GitHub.saveDownload(temporary, name: asset.name, directory: documents.appendingPathComponent("Downloads", isDirectory: true))
-        downloadedFiles[repo.id] = saved
-        downloadMessages[repo.id] = "Скачано: \(saved.lastPathComponent)\nФайлы → На iPhone → RepoSwitch → Downloads"
+        let appDirectory = documents.appendingPathComponent("Downloads", isDirectory: true)
+        // NSFileCoordinator/provider writes may take time. Do not block UI.
+        let saved = try await Task.detached(priority: .utility) {
+            try destination.save(temporary: temporary, name: asset.name, appDirectory: appDirectory)
+        }.value
+        guard tokenVersion == version, entries.contains(repo), !Task.isCancelled else { return }
+        // External URLs are no longer in scope. Share those files directly
+        // from the chosen Files folder; app-folder ShareLink remains available.
+        if saved.inAppFolder { downloadedFiles[repo.id] = saved.url }
+        downloadMessages[repo.id] = "Скачано: \(saved.url.lastPathComponent)\n\(saved.label)"
     }
 
     private static func downloadError(_ error: Error) -> String {
@@ -352,6 +397,7 @@ struct ContentView: View {
     @State private var formError: String?
     @State private var unlockingRepo: SavedRepo?
     @State private var unlockConfirmation = false
+    @State private var choosingDownloadFolder = false
 
     var body: some View {
         NavigationStack {
@@ -600,6 +646,12 @@ struct ContentView: View {
                 Text(message).font(.footnote).foregroundStyle(.secondary)
                     .padding(.horizontal, 12).padding(.bottom, 8).textSelection(.enabled)
             }
+            if model.downloadFolderProblem != nil {
+                Button("Выбрать папку загрузок заново") { openSettings() }
+                    .buttonStyle(.plain)
+                    .font(.footnote.weight(.medium)).foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 12).padding(.bottom, 8)
+            }
             if let file = model.downloadedFiles[repo.id] {
                 ShareLink(item: file) {
                     Label("Поделиться файлом", systemImage: "square.and.arrow.up")
@@ -743,6 +795,22 @@ struct ContentView: View {
     private var settingsSheet: some View {
         NavigationStack {
             Form {
+                Section("Папка загрузок") {
+                    Text(model.downloadDestination.label).font(.subheadline)
+                    if let problem = model.downloadFolderProblem {
+                        Text(problem).font(.footnote).foregroundStyle(.red)
+                    }
+                    Button {
+                        choosingDownloadFolder = true
+                    } label: { Label("Выбрать папку в Файлах", systemImage: "folder") }
+                    .disabled(model.downloadingRepo != nil || model.downloadChoice != nil)
+                    if model.downloadDestination.isShared {
+                        Button("Вернуть папку RepoSwitch") { model.resetDownloadFolder() }
+                            .disabled(model.downloadingRepo != nil || model.downloadChoice != nil)
+                    }
+                    Text("Выберите общую папку «Загрузки» на iPhone или в iCloud Drive. Следующие файлы будут сохраняться туда автоматически. При потере доступа приложение попросит выбрать папку заново.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 Section("Доступ к GitHub") {
                     if model.hasToken { Label("Токен хранится на этом iPhone", systemImage: "checkmark.shield") }
                     SecureField("github_pat_…", text: $draftToken)
@@ -764,6 +832,12 @@ struct ContentView: View {
             }
             .navigationTitle("Настройки")
             .navigationBarTitleDisplayMode(.inline)
+            .sheet(isPresented: $choosingDownloadFolder) {
+                DownloadFolderPicker { url in
+                    if let url { model.selectDownloadFolder(url) }
+                    choosingDownloadFolder = false
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { settings = false } }
                 ToolbarItem(placement: .confirmationAction) {
@@ -786,6 +860,32 @@ struct ContentView: View {
     }
 }
 
+
+/// Open a directory in place so the system grants the real security-scoped
+/// URL. Using asCopy:true would copy instead of grant persistent access.
+private struct DownloadFolderPicker: UIViewControllerRepresentable {
+    let finish: (URL?) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(finish: finish) }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let finish: (URL?) -> Void
+        init(finish: @escaping (URL?) -> Void) { self.finish = finish }
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            finish(urls.first)
+        }
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { finish(nil) }
+    }
+}
 
 private struct ActionRunRow: View {
     let run: GitHubRun

@@ -17,6 +17,8 @@ jobs:
         run: |
           swiftc -swift-version 5 -parse-as-library Sources/GitHub.swift Tests/Smoke.swift -o "$RUNNER_TEMP/repo-tests"
           "$RUNNER_TEMP/repo-tests"
+      - name: Validate source Info.plist
+        run: plutil -lint Info.plist
       - name: Build unsigned iPhone archive
         run: |
           set -o pipefail
@@ -31,16 +33,16 @@ jobs:
           app="$RUNNER_TEMP/RepoSwitch.xcarchive/Products/Applications/RepoSwitch.app"
           /usr/libexec/PlistBuddy -c 'Print :DTPlatformName' "$app/Info.plist" | grep -qx iphoneos
           lipo "$app/RepoSwitch" -verify_arch arm64
-          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist" | grep -qx 1.2
-          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist" | grep -qx 4
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist" | grep -qx 1.2.1
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist" | grep -qx 5
           /usr/libexec/PlistBuddy -c 'Print :UIFileSharingEnabled' "$app/Info.plist" | grep -qx true
           /usr/libexec/PlistBuddy -c 'Print :LSSupportsOpeningDocumentsInPlace' "$app/Info.plist" | grep -qx true
           ditto "$app" "$RUNNER_TEMP/repo-output/Payload/RepoSwitch.app"
           cd "$RUNNER_TEMP/repo-output"
-          zip -qry RepoSwitch-1.2-unsigned.ipa Payload
-          unzip -tq RepoSwitch-1.2-unsigned.ipa
+          zip -qry RepoSwitch-1.2.1-unsigned.ipa Payload
+          unzip -tq RepoSwitch-1.2.1-unsigned.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: RepoSwitch-1.2-unsigned
-          path: ${{ runner.temp }}/repo-output/RepoSwitch-1.2-unsigned.ipa
+          name: RepoSwitch-1.2.1-unsigned
+          path: ${{ runner.temp }}/repo-output/RepoSwitch-1.2.1-unsigned.ipa
           if-no-files-found: error

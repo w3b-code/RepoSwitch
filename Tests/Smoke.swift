@@ -368,6 +368,76 @@ struct Tests {
         precondition(!GitHub.safeFilename("../path") && !GitHub.safeFilename("path\\file") && !GitHub.safeFilename("."))
         let fileRequests = await downloads.requests()
         precondition(fileRequests.filter { $0.url?.host != "api.github.com" }.count == 4)
+        // Saved folder is a bookmark, not a path string, and corrupted data
+        // does not silently revert to the app's Downloads directory.
+        let folder = temporaryRoot.appendingPathComponent("SharedDownloads")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let bookmark = Data([1, 2, 3, 4])
+        let persisted = try JSONEncoder().encode(SharedDownloadFolder(bookmark: bookmark, label: "Файлы → SharedDownloads"))
+        let chosen = DownloadDestination.restore(persisted)
+        precondition(chosen.isShared && chosen.label == "Файлы → SharedDownloads")
+        precondition(DownloadDestination.restore(nil) == .appFolder)
+        precondition(DownloadDestination.restore(Data("bad".utf8)) == .invalidBookmark)
+        var started = 0, stopped = 0
+        let granted = SharedFolderAccess(resolve: { data in
+            precondition(data == bookmark)
+            return (folder, false)
+        }, begin: { url in
+            precondition(url == folder)
+            started += 1
+            return true
+        }, end: { url in
+            precondition(url == folder)
+            stopped += 1
+        })
+        try chosen.validate(access: granted)
+        precondition(started == 1 && stopped == 1)
+        let staged = temporaryRoot.appendingPathComponent("staged")
+        try Data("payload".utf8).write(to: staged)
+        let external = try chosen.save(temporary: staged, name: "Build.zip", appDirectory: destination, access: granted)
+        precondition(!external.inAppFolder && external.url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path == folder.resolvingSymlinksInPath().standardizedFileURL.path)
+        let externalData = try Data(contentsOf: external.url)
+        precondition(externalData == Data("payload".utf8) && external.label.contains("SharedDownloads"))
+        try Data("new payload".utf8).write(to: staged)
+        let another = try chosen.save(temporary: staged, name: "Build.zip", appDirectory: destination, access: granted)
+        precondition(another.url.lastPathComponent == "Build (2).zip")
+        let preserved = try Data(contentsOf: external.url)
+        precondition(preserved == Data("payload".utf8) && started == stopped && started == 3)
+        let folderEntries = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        precondition(Set(folderEntries) == Set(["Build.zip", "Build (2).zip"]))
+
+        let stale = SharedFolderAccess(resolve: { _ in (folder, true) },
+                                        begin: { _ in preconditionFailure("stale bookmark accessed") },
+                                        end: { _ in preconditionFailure("stale bookmark stopped") })
+        let deniedFolder = SharedFolderAccess(resolve: { _ in (folder, false) }, begin: { _ in false },
+                                               end: { _ in preconditionFailure("denied scope stopped") })
+        let broken = SharedFolderAccess(resolve: { _ in throw TestFailure.expectedFailure },
+                                        begin: { _ in preconditionFailure("invalid bookmark accessed") },
+                                        end: { _ in preconditionFailure("invalid bookmark stopped") })
+        try Data("keep temp".utf8).write(to: staged)
+        for access in [stale, deniedFolder, broken] {
+            do {
+                _ = try chosen.save(temporary: staged, name: "MustNotSave.zip", appDirectory: destination, access: access)
+                throw TestFailure.expectedFailure
+            } catch RepoError.downloadFolderAccess { }
+            precondition(FileManager.default.fileExists(atPath: staged.path))
+            precondition(!FileManager.default.fileExists(atPath: destination.appendingPathComponent("MustNotSave.zip").path))
+        }
+        let deleted = temporaryRoot.appendingPathComponent("missing-folder")
+        var deletedStopped = false
+        let missingFolder = SharedFolderAccess(resolve: { _ in (deleted, false) }, begin: { _ in true },
+                                                end: { _ in deletedStopped = true })
+        do {
+            _ = try chosen.save(temporary: staged, name: "MustNotSave.zip", appDirectory: destination, access: missingFolder)
+            throw TestFailure.expectedFailure
+        } catch RepoError.downloadFolderAccess { }
+        precondition(deletedStopped && !FileManager.default.fileExists(atPath: deleted.path))
+        do {
+            _ = try DownloadDestination.invalidBookmark.save(temporary: staged, name: "MustNotSave.zip", appDirectory: destination)
+            throw TestFailure.expectedFailure
+        } catch RepoError.downloadFolderAccess { }
+        precondition(!FileManager.default.fileExists(atPath: destination.appendingPathComponent("MustNotSave.zip").path))
+        print("PASS: folder bookmark persistence, balanced scope access, stale/denied/invalid/no directory, coordinated save and collision behavior, no fallback on failure.")
         print("PASS: failed build timing, never-started allocation timing, unknown execution timing, streamed artifacts and release assets, expiration, safe names, collision-free save, HTTP/redirect/payload validation and token stripping.")
         print("PASS: actual job timestamps exclude queue time, active and completed durations, skipped/cancelled placeholders, latest attempt, caching, absent timing.")
         print("PASS: exact token-filtered repository discovery, pagination, GET-only Actions history, ordering, live duration, status, missing permissions and identity checks.")
