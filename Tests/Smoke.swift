@@ -124,11 +124,14 @@ private actor DownloadTape {
         case "/repos/example/demo/releases":
             precondition(URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "per_page" })?.value == "3")
             if mode == "releaseForbidden" { status = 403; body = "{}" }
-            else {
+            else if mode == "inline" {
+                body = #"[{"id":57,"tag_name":null,"name":"   ","draft":true,"prerelease":false,"assets":[]},{"id":55,"tag_name":"v1.2","draft":false,"prerelease":false,"assets":[{"id":12,"name":"app.ipa","size":5,"state":"uploaded"},{"id":12,"name":"duplicate","size":5,"state":"uploaded"},{"id":13,"name":"temp","size":0,"state":"starter"},{"id":14,"name":"../file","size":0,"state":"uploaded"}]}]"#
+            } else {
                 body = #"[{"id":56,"tag_name":"v2.0-beta","name":"Beta","draft":false,"prerelease":true,"created_at":"2026-12-22T21:00:00Z","published_at":"2026-12-22T21:15:00Z"},{"id":55,"tag_name":"v1.2","name":"Stable","draft":false,"prerelease":false,"created_at":"2026-12-21T20:01:00Z","published_at":"2026-12-21T20:10:00Z"},{"id":54,"tag_name":"draft/next","draft":true,"prerelease":false,"created_at":"2026-12-20T19:00:00Z","published_at":null},{"id":53,"tag_name":"old","draft":false,"prerelease":false}]"#
             }
         case "/repos/example/demo/releases/latest":
             if mode == "noLatest" { status = 404; body = "{}" }
+            else if mode == "latestForbidden" { status = 403; body = "{}" }
             else if mode == "latestError" { status = 503; body = "{}" }
             else { body = #"{"id":55}"# }
         case "/repos/example/demo/releases/55/assets":
@@ -163,9 +166,12 @@ private actor DownloadTape {
             // The archive endpoint returns 415 for the old binary Accept
             // selection. The release asset endpoint requires octet-stream.
             let expected = url.path.hasSuffix("/zip") ? "application/vnd.github+json" : "application/octet-stream"
-            if request.value(forHTTPHeaderField: "Accept") != expected {
+            let accept = request.value(forHTTPHeaderField: "Accept")
+            let fallback = mode == "fallback" && url.path.hasSuffix("/zip") && accept == nil
+            if !fallback && (accept != expected || mode == "fallback" || mode == "always415") {
                 status = 415; body = Data("{\"message\":\"Unsupported Media Type\"}".utf8)
-            } else if mode == "gone" { status = 410 }
+            } else if mode == "rateLimit" { status = 403; headers["X-RateLimit-Remaining"] = "0" }
+            else if mode == "gone" { status = 410 }
             else if mode == "badRedirect" { status = 302; headers["Location"] = "https://evil.example/steal" }
             else if url.path.hasSuffix("/zip") {
                 status = 302; headers["Location"] = "https://build.blob.core.windows.net/test.zip?sig=MOCK"
@@ -185,6 +191,8 @@ private actor DownloadTape {
                 body = Data("asset".utf8); headers["Content-Type"] = "application/octet-stream"
             } else if host == "build.blob.core.windows.net" {
                 body = mode == "wrongPayload" ? Data("{\"error\":\"test\"}".utf8) : Data([80,75,5,6] + Array(repeating: UInt8(0), count: 18))
+                if mode == "cutZip" { body[20] = 2 }
+                if mode == "zipComment" { body[20] = 2; body.append(contentsOf: [65, 66]) }
                 headers["Content-Type"] = mode == "wrongPayload" ? "application/json" : "application/zip"
             } else { throw TestFailure.expectedFailure }
         }
@@ -362,7 +370,7 @@ struct Tests {
         precondition(feed.releases[1].title == "Stable" && feed.releases[1].tag == "v1.2")
         precondition(feed.releases[1].date == ISO8601DateFormatter().date(from: "2026-12-21T20:10:00Z"))
         precondition(feed.releases[2].draft && !feed.releases[2].published)
-        precondition(feed.releases[2].link(repo: repo)?.absoluteString == "https://github.com/example/demo/releases/tag/draft%2Fnext")
+        precondition(feed.releases[2].link(repo: repo)?.absoluteString == "https://github.com/example/demo/releases")
         let releases = try await downloader.releaseAssets(repo: repo, releaseID: 55, token: token)
         precondition(releases.map(\.name) == ["RepoSwitch.ipa", "Notes.txt"])
         let emptyAssets = try await downloader.releaseAssets(repo: repo, releaseID: 56, token: token)
@@ -373,6 +381,14 @@ struct Tests {
         await downloads.configure("latestError")
         let latestError = try await downloader.recentReleases(repo: repo, token: token)
         precondition(latestError.releases.count == 3 && latestError.latestWarning != nil)
+        await downloads.configure("latestForbidden")
+        let unmarked = try await downloader.recentReleases(repo: repo, token: token)
+        precondition(unmarked.releases.count == 3 && unmarked.latestWarning != nil)
+        await downloads.configure("inline")
+        let inline = try await downloader.recentReleases(repo: repo, token: token)
+        precondition(inline.releases[0].files == [] && inline.releases[0].title == "Без названия")
+        precondition(inline.releases[1].files?.map(\.name) == ["app.ipa"])
+        precondition(feed.releases.allSatisfy { $0.files == nil })
         await downloads.configure("releaseForbidden")
         do { _ = try await downloader.recentReleases(repo: repo, token: token); throw TestFailure.expectedFailure }
         catch RepoError.releases(403) { }
@@ -426,6 +442,34 @@ struct Tests {
         precondition(archiveRequests.dropFirst().allSatisfy { $0.value(forHTTPHeaderField: "Accept") == "application/vnd.github+json" })
         let releaseRequests = fileRequests.filter { $0.url?.host == "api.github.com" && $0.url?.path.contains("/releases/assets/") == true }
         precondition(!releaseRequests.isEmpty && releaseRequests.allSatisfy { $0.value(forHTTPHeaderField: "Accept") == "application/octet-stream" })
+        await downloads.configure("fallback")
+        let retried = try await downloader.download(repo: repo, asset: artifacts[0], token: token)
+        try FileManager.default.removeItem(at: retried)
+        let attempts = Array((await downloads.requests()).dropFirst(fileRequests.count))
+        precondition(attempts.count == 3 && attempts[0].url == attempts[1].url)
+        precondition(attempts[1].value(forHTTPHeaderField: "Accept") == nil)
+        precondition(attempts[2].value(forHTTPHeaderField: "Authorization") == nil)
+        await downloads.configure("always415")
+        let before415 = await downloads.requests().count
+        for asset in [artifacts[0], releases[0]] {
+            do { _ = try await downloader.download(repo: repo, asset: asset, token: token); throw TestFailure.expectedFailure }
+            catch RepoError.downloadHTTP(415) { }
+        }
+        let after415 = await downloads.requests().count
+        precondition(after415 == before415 + 3)
+        await downloads.configure("rateLimit")
+        do { _ = try await downloader.download(repo: repo, asset: releases[0], token: token); throw TestFailure.expectedFailure }
+        catch RepoError.rejected(429) { }
+        await downloads.configure("cutZip")
+        do { _ = try await downloader.download(repo: repo, asset: artifacts[0], token: token); throw TestFailure.expectedFailure }
+        catch RepoError.downloadInvalid { }
+        await downloads.configure("zipComment")
+        let commented = try await downloader.download(repo: repo, asset: artifacts[0], token: token)
+        try FileManager.default.removeItem(at: commented)
+        let remainingFiles = try FileManager.default.contentsOfDirectory(atPath: temporaryRoot.path)
+        precondition(remainingFiles == ["Downloads"])
+        print("PASS: inline assets, unavailable badge, bounded Actions 415 recovery, no metadata retry on Releases, rate limit, ZIP end record and temporary file cleanup.")
+        #if canImport(Darwin)
         // Saved folder is a bookmark, not a path string, and corrupted data
         // does not silently revert to the app's Downloads directory.
         let folder = temporaryRoot.appendingPathComponent("SharedDownloads")
@@ -496,6 +540,7 @@ struct Tests {
         } catch RepoError.downloadFolderAccess { }
         precondition(!FileManager.default.fileExists(atPath: destination.appendingPathComponent("MustNotSave.zip").path))
         print("PASS: folder bookmark persistence, balanced scope access, stale/denied/invalid/no directory, coordinated save and collision behavior, no fallback on failure.")
+        #endif
         print("PASS: release list/pre-release/draft, latest ID distinct from first result, latest 404/error, real paginated assets, source-specific Accept (reproduced 415 on old Actions header), binary release and ZIP redirect, secure downloads.")
         print("PASS: failed build timing, never-started allocation timing, unknown execution timing, streamed artifacts and release assets, expiration, safe names, collision-free save, HTTP/redirect/payload validation and token stripping.")
         print("PASS: actual job timestamps exclude queue time, active and completed durations, skipped/cancelled placeholders, latest attempt, caching, absent timing.")

@@ -220,7 +220,8 @@ private struct GitHubReleaseAsset: Decodable {
 
 private struct GitHubRelease: Decodable {
     let id: Int64
-    let tag_name: String
+    let tag_name: String?
+    let assets: [GitHubReleaseAsset]?
     let name: String?
     let draft: Bool
     let prerelease: Bool
@@ -241,9 +242,11 @@ struct ReleaseSummary: Identifiable, Sendable {
     let latest: Bool
     let date: Date?
     let published: Bool
+    let files: [DownloadAsset]?
 
     func link(repo: SavedRepo) -> URL? {
-        guard let name = try? GitHub.name(repo.name), !tag.isEmpty else { return nil }
+        guard let name = try? GitHub.name(repo.name) else { return nil }
+        if draft || tag.isEmpty { return URL(string: "https://github.com/\(name)/releases") }
         var allowed = CharacterSet.urlPathAllowed
         allowed.remove(charactersIn: "/?#%")
         guard let segment = tag.addingPercentEncoding(withAllowedCharacters: allowed),
@@ -280,7 +283,7 @@ enum RepoError: LocalizedError {
         case let .releases(code): return "GitHub Releases вернул HTTP \(code)."
         case .downloadHTTP(401), .downloadHTTP(403), .downloadHTTP(404): return "Файл недоступен. Проверьте права токена; для Actions — Actions: Read-only, для Releases — Contents: Read-only."
         case .downloadHTTP(410): return "Срок хранения файла закончился."
-        case .downloadHTTP(415): return "GitHub отклонил формат запроса (HTTP 415). Обновите RepoSwitch и попробуйте снова."
+        case .downloadHTTP(415): return "GitHub отклонил формат запроса (HTTP 415). Повторите скачивание или откройте файл на GitHub."
         case let .downloadHTTP(code): return "Скачивание не удалось: HTTP \(code)."
         case .downloadInvalid: return "Скачивание не удалось: GitHub вернул неподходящий адрес или неполный файл."
         case .downloadStorage: return "Не удалось сохранить файл. Проверьте свободное место на iPhone."
@@ -291,158 +294,6 @@ enum RepoError: LocalizedError {
         case .unclear: return "Не удалось подтвердить результат. Обновите список перед следующим изменением."
         case .storage: return "Не удалось обратиться к Связке ключей iPhone."
         }
-    }
-}
-
-/// A persisted document-picker bookmark, not a string path.
-struct SharedDownloadFolder: Codable, Equatable, Sendable {
-    let bookmark: Data
-    let label: String
-}
-
-enum DownloadDestination: Equatable, Sendable {
-    case appFolder
-    case selected(SharedDownloadFolder)
-    case invalidBookmark
-
-    static func restore(_ stored: Data?) -> Self {
-        guard let stored else { return .appFolder }
-        guard let folder = try? JSONDecoder().decode(SharedDownloadFolder.self, from: stored),
-              !folder.bookmark.isEmpty, !folder.label.isEmpty else { return .invalidBookmark }
-        return .selected(folder)
-    }
-
-    var label: String {
-        switch self {
-        case .appFolder: return "Файлы → На iPhone → RepoSwitch → Downloads"
-        case .selected(let folder): return folder.label
-        case .invalidBookmark: return "Выбранная папка недоступна"
-        }
-    }
-
-    var isShared: Bool {
-        if case .appFolder = self { return false }
-        return true
-    }
-
-    func validate(access: SharedFolderAccess = .live) throws {
-        switch self {
-        case .appFolder: return
-        case .invalidBookmark: throw RepoError.downloadFolderAccess
-        case .selected(let folder):
-            try access.withFolder(folder.bookmark) { url in
-                _ = try SharedFolderAccess.inspect(url)
-            }
-        }
-    }
-
-    func save(temporary: URL, name: String, appDirectory: URL,
-              access: SharedFolderAccess = .live) throws -> SavedDownload {
-        switch self {
-        case .appFolder:
-            let file = try GitHub.saveDownload(temporary, name: name, directory: appDirectory)
-            return SavedDownload(url: file, label: label, inAppFolder: true)
-        case .invalidBookmark:
-            throw RepoError.downloadFolderAccess
-        case .selected(let folder):
-            return try access.withFolder(folder.bookmark) { url in
-                // Coordinate the write with the provider. A changed/missing
-                // directory must fail; never create a new destination or silently
-                // fall back to the app folder.
-                var coordinationError: NSError?
-                var result: Result<SavedDownload, Error>?
-                NSFileCoordinator().coordinate(writingItemAt: url, options: [], error: &coordinationError) { directory in
-                    result = Result {
-                        guard GitHub.safeFilename(name) else { throw RepoError.downloadInvalid }
-                        let location = try SharedFolderAccess.directoryLabel(directory)
-                        // Stage with a unique name so an incomplete transfer is
-                        // never presented under the expected final filename.
-                        let stage = directory.appendingPathComponent(".reposwitch-\(UUID().uuidString).part")
-                        defer { try? FileManager.default.removeItem(at: stage) }
-                        do { try FileManager.default.moveItem(at: temporary, to: stage) }
-                        catch { throw RepoError.downloadFolderAccess }
-                        let file: URL
-                        do {
-                            file = try GitHub.saveDownload(stage, name: name, directory: directory, createDirectory: false)
-                        } catch RepoError.downloadStorage {
-                            throw RepoError.downloadFolderAccess
-                        }
-                        return SavedDownload(url: file, label: location, inAppFolder: false)
-                    }
-                }
-                guard coordinationError == nil, let result else { throw RepoError.downloadFolderAccess }
-                return try result.get()
-            }
-        }
-    }
-}
-
-struct SavedDownload: Sendable {
-    let url: URL
-    let label: String
-    let inAppFolder: Bool
-}
-
-/// Injectable resource access so missing, stale and denied bookmarks can be
-/// tested without requiring a physical Files provider in CI.
-struct SharedFolderAccess {
-    var resolve: (Data) throws -> (URL, Bool)
-    var begin: (URL) -> Bool
-    var end: (URL) -> Void
-
-    static var live: Self {
-        Self(resolve: { data in
-            var stale = false
-            let url = try URL(resolvingBookmarkData: data, bookmarkDataIsStale: &stale)
-            return (url, stale)
-        }, begin: { $0.startAccessingSecurityScopedResource() },
-           end: { $0.stopAccessingSecurityScopedResource() })
-    }
-
-    func withFolder<T>(_ bookmark: Data, operation: (URL) throws -> T) throws -> T {
-        let url: URL
-        let stale: Bool
-        do {
-            let resolved = try resolve(bookmark)
-            url = resolved.0
-            stale = resolved.1
-        }
-        catch { throw RepoError.downloadFolderAccess }
-        guard !stale, url.isFileURL, begin(url) else { throw RepoError.downloadFolderAccess }
-        defer { end(url) }
-        return try operation(url)
-    }
-
-    /// Apple's iOS directory-picker pattern uses a minimal bookmark preserving
-    /// the implicitly granted security scope, not the macOS-only explicit flag.
-    static func select(_ url: URL) throws -> SharedDownloadFolder {
-        guard url.isFileURL, url.startAccessingSecurityScopedResource() else { throw RepoError.downloadFolderAccess }
-        defer { url.stopAccessingSecurityScopedResource() }
-        do {
-            let name = try inspect(url)
-            let data = try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
-            guard !data.isEmpty else { throw RepoError.downloadFolderAccess }
-            return SharedDownloadFolder(bookmark: data, label: name)
-        } catch { throw RepoError.downloadFolderAccess }
-    }
-
-    static func inspect(_ url: URL) throws -> String {
-        var coordinationError: NSError?
-        var result: Result<String, Error>?
-        NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { directory in
-            result = Result { try directoryLabel(directory) }
-        }
-        guard coordinationError == nil, let result else { throw RepoError.downloadFolderAccess }
-        return try result.get()
-    }
-
-    fileprivate static func directoryLabel(_ directory: URL) throws -> String {
-        guard directory.isFileURL,
-              let values = try? directory.resourceValues(forKeys: [.isDirectoryKey, .nameKey]),
-              values.isDirectory == true else { throw RepoError.downloadFolderAccess }
-        let name = values.name ?? directory.lastPathComponent
-        let cloud = (try? directory.resourceValues(forKeys: [.isUbiquitousItemKey]))?.isUbiquitousItem == true
-        return (cloud ? "iCloud Drive → " : "Файлы → ") + (name.isEmpty ? "Выбранная папка" : name)
     }
 }
 
@@ -729,26 +580,36 @@ struct GitHub: Sendable {
                 }
             } catch {
                 try Task.checkCancellation()
-                if let error = error as? RepoError {
-                    switch error {
-                    case .rejected(401), .releases(403): throw error
-                    default: break
-                    }
-                }
-                if let problem = error as? RepoError {
-                    warning = "Latest: " + (problem.errorDescription ?? "Не удалось проверить отметку.")
-                } else { warning = "Не удалось проверить отметку Latest." }
+                if let problem = error as? RepoError, case .rejected(401) = problem { throw problem }
+                // A failed optional badge lookup must not hide an accessible list.
+                warning = "Не удалось проверить отметку Latest."
             }
         }
         var seen = Set<Int64>()
-        let releases = rows.filter { $0.id > 0 && seen.insert($0.id).inserted }.prefix(3).map {
-            ReleaseSummary(id: $0.id, tag: $0.tag_name,
-                           title: $0.name.flatMap { $0.isEmpty ? nil : $0 } ?? $0.tag_name,
-                           draft: $0.draft, prerelease: $0.prerelease,
-                           latest: latestID == $0.id && !$0.draft && !$0.prerelease,
-                           date: $0.published_at ?? $0.created_at, published: $0.published_at != nil)
+        let releases = rows.filter { $0.id > 0 && seen.insert($0.id).inserted }.prefix(3).map { row in
+            let tag = row.tag_name ?? ""
+            let title = row.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            // Use the inline list for small releases. For potentially paginated
+            // responses fetch the dedicated endpoint when the row opens.
+            let files = row.assets.flatMap { $0.count < 30 ? Self.uploads($0) : nil }
+            return ReleaseSummary(id: row.id, tag: tag,
+                                  title: title.isEmpty ? (tag.isEmpty ? "Без названия" : tag) : title,
+                                  draft: row.draft, prerelease: row.prerelease,
+                                  latest: latestID == row.id && !row.draft && !row.prerelease,
+                                  date: row.published_at ?? row.created_at, published: row.published_at != nil,
+                                  files: files)
         }
-        return ReleaseFeed(releases: Array(releases), latestWarning: warning)
+        return ReleaseFeed(releases: releases, latestWarning: warning)
+    }
+
+    private static func uploads(_ items: [GitHubReleaseAsset]) -> [DownloadAsset] {
+        var seen = Set<Int64>()
+        return items.compactMap { item in
+            guard item.state == "uploaded", item.id > 0, item.size >= 0,
+                  safeFilename(item.name), seen.insert(item.id).inserted else { return nil }
+            return DownloadAsset(source: .release, assetID: item.id, name: item.name, bytes: item.size,
+                                 label: nil, contentType: item.content_type)
+        }
     }
 
     /// The release asset endpoint returns the real uploaded files separately
@@ -765,11 +626,7 @@ struct GitHub: Sendable {
             let (data, response) = try await transport(request)
             try Self.checkListing(response, source: .release)
             let items = try JSONDecoder().decode([GitHubReleaseAsset].self, from: data)
-            for item in items where item.state == "uploaded" && item.id > 0 && item.size >= 0 {
-                guard seen.insert(item.id).inserted, Self.safeFilename(item.name) else { continue }
-                result.append(DownloadAsset(source: .release, assetID: item.id, name: item.name, bytes: item.size,
-                                            label: nil, contentType: item.content_type))
-            }
+            result.append(contentsOf: Self.uploads(items).filter { seen.insert($0.assetID).inserted })
             if items.count < 100 { break }
             if page == 100 { throw RepoError.unclear }
         }
@@ -817,18 +674,33 @@ struct GitHub: Sendable {
         // Actions' /zip endpoint negotiates the JSON media type and sends a
         // 302 signed archive URL. Release asset /assets/{id} negotiates the
         // binary stream. Using octet-stream for Actions can return HTTP 415.
-        request.setValue(asset.source == .artifact ? "application/vnd.github+json" : "application/octet-stream",
-                         forHTTPHeaderField: "Accept")
-        for _ in 0..<4 {
+        if asset.source == .release {
+            request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
+        }
+        var redirects = 0
+        while redirects <= 3 {
             try Task.checkCancellation()
             let (file, response) = try await downloadTransport(request)
             var keep = false
             defer { if !keep { try? FileManager.default.removeItem(at: file) } }
             guard let http = response as? HTTPURLResponse else { throw RepoError.downloadInvalid }
+            // Only retry media negotiation once on GitHub's archive endpoint.
+            // A release without octet-stream would return JSON metadata.
+            if http.statusCode == 415, asset.source == .artifact, redirects == 0,
+               request.value(forHTTPHeaderField: "Accept") != nil {
+                request.setValue(nil, forHTTPHeaderField: "Accept")
+                continue
+            }
             if [301, 302, 303, 307, 308].contains(http.statusCode) {
+                redirects += 1
                 guard let location = http.value(forHTTPHeaderField: "Location") else { throw RepoError.downloadInvalid }
                 request = try Self.redirectedDownloadRequest(location)
                 continue
+            }
+            if http.statusCode == 429 || (http.statusCode == 403 &&
+                (http.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0" ||
+                 http.value(forHTTPHeaderField: "Retry-After") != nil)) {
+                throw RepoError.rejected(429)
             }
             guard http.statusCode == 200 else { throw RepoError.downloadHTTP(http.statusCode) }
             try Task.checkCancellation()
@@ -848,12 +720,13 @@ struct GitHub: Sendable {
                 // Validate the ZIP end marker too, even for streamed/chunked files.
                 try handle.seek(toOffset: UInt64(max(0, size - 65_557)))
                 let tail = try handle.readToEnd() ?? Data()
-                guard tail.range(of: Data([80,75,5,6])) != nil else { throw RepoError.downloadInvalid }
+                guard Self.hasZipEndRecord(tail) else { throw RepoError.downloadInvalid }
             } else {
                 // Binary assets return 200 or redirect, and have an exact size.
                 guard size == asset.bytes else { throw RepoError.downloadInvalid }
                 let mime = http.mimeType?.lowercased()
-                let declared = asset.contentType?.lowercased()
+                let declared = asset.contentType?.lowercased().components(separatedBy: ";").first?
+                    .trimmingCharacters(in: .whitespaces)
                 if mime == "application/json" || mime == "text/html" {
                     guard mime == declared else { throw RepoError.downloadInvalid }
                 }
@@ -862,6 +735,21 @@ struct GitHub: Sendable {
             return file
         }
         throw RepoError.downloadInvalid
+    }
+
+    // A signature alone may be part of the compressed data. The fixed
+    // 22-byte record plus its variable-length comment must reach EOF.
+    private static func hasZipEndRecord(_ tail: Data) -> Bool {
+        guard tail.count >= 22 else { return false }
+        let signature = Data([80, 75, 5, 6])
+        var limit = tail.endIndex - 18
+        while let record = tail.range(of: signature, options: .backwards, in: tail.startIndex..<limit) {
+            let start = record.lowerBound
+            let length = Int(tail[start + 20]) + 256 * Int(tail[start + 21])
+            if start + 22 + length == tail.endIndex { return true }
+            limit = start
+        }
+        return false
     }
 
     /// No implicit overwrite: preserve earlier downloads of the same name.

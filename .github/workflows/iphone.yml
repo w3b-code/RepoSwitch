@@ -6,6 +6,18 @@ on:
 permissions:
   contents: read
 jobs:
+  transport:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Parse Swift sources and check GitHub downloads
+        run: |
+          swiftc -parse Sources/*.swift
+          swiftc -swift-version 5 -parse-as-library Sources/GitHub.swift Tests/Smoke.swift -o "$RUNNER_TEMP/repo-tests"
+          "$RUNNER_TEMP/repo-tests"
   ios:
     runs-on: macos-15
     timeout-minutes: 30
@@ -13,9 +25,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Test GitHub transport (mock, no repo writes)
+      - name: Test GitHub transport and Files integration
         run: |
-          swiftc -swift-version 5 -parse-as-library Sources/GitHub.swift Tests/Smoke.swift -o "$RUNNER_TEMP/repo-tests"
+          swiftc -swift-version 5 -parse-as-library Sources/GitHub.swift Sources/DownloadFolder.swift Tests/Smoke.swift -o "$RUNNER_TEMP/repo-tests"
           "$RUNNER_TEMP/repo-tests"
       - name: Check generated Xcode project
         run: |
