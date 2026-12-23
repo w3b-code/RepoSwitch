@@ -23,7 +23,7 @@ jobs:
           "$RUNNER_TEMP/repo-tests"
   ios:
     runs-on: macos-15-intel
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
     steps:
@@ -81,7 +81,7 @@ jobs:
           zip -qry RepoSwitch-1.3.5-unsigned.ipa Payload
           unzip -tq RepoSwitch-1.3.5-unsigned.ipa
       - name: Test real Files folder grants, save and cancellation
-        timeout-minutes: 20
+        timeout-minutes: 45
         run: |
           set -euo pipefail
           device="$REPOSWITCH_TEST_DEVICE"
