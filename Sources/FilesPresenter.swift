@@ -9,7 +9,7 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
     weak var anchor: UIView?
     private var active: UIDocumentPickerViewController?
     private var callback: ((Result<URL, Error>) -> Void)?
-    private var observer: Task<Void, Never>?
+    private var presentation: Task<Void, Never>?
 
     func chooseFolder(completion: @escaping (Result<URL, Error>) -> Void) {
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
@@ -39,6 +39,14 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
 
     private func present(_ picker: UIDocumentPickerViewController,
                          completion: @escaping (Result<URL, Error>) -> Void) {
+        // Only a new user request can supersede an unanswered picker. Files
+        // may take several seconds to return a URL after its UI disappears.
+        if let prior = active, prior.presentingViewController == nil {
+            prior.delegate = nil
+            presentation?.cancel()
+            active = nil
+            callback = nil
+        }
         guard active == nil, let root = anchor?.window?.rootViewController else {
             completion(.failure(RepoError.downloadFolderAccess))
             return
@@ -46,8 +54,7 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
         active = picker
         callback = completion
         picker.delegate = self
-        picker.modalPresentationStyle = .fullScreen
-        observer = Task { [weak self, weak picker, weak root] in
+        presentation = Task { [weak self, weak picker, weak root] in
             guard let root, let picker else { return }
             // The archive selection sheet may still be animating out.
             for _ in 0..<20 where root.presentedViewController != nil {
@@ -60,21 +67,20 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
             }
             root.view.endEditing(true)
             root.present(picker, animated: true)
-            // A disappearing view is not a cancellation. Give the delegate
-            // time to deliver the URL before recovering a lost callback.
-            repeat {
-                do { try await Task.sleep(nanoseconds: 500_000_000) } catch { return }
-            } while picker.presentingViewController != nil
-            do { try await Task.sleep(nanoseconds: 1_500_000_000) } catch { return }
-            self?.finish(picker, .failure(RepoError.downloadFolderAccess))
+            // Keep the delegate and completion alive until UIKit actually
+            // reports selection or cancellation. No dismissal timer.
         }
     }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
         guard let url = urls.first else {
-            finish(controller, .failure(RepoError.downloadFolderAccess))
+            finish(controller, .failure(CocoaError(.fileReadUnknown)))
             return
         }
+        finish(controller, .success(url))
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentAt url: URL) {
         finish(controller, .success(url))
     }
 
@@ -84,8 +90,8 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
 
     private func finish(_ picker: UIDocumentPickerViewController, _ result: Result<URL, Error>) {
         guard active === picker else { return }
-        observer?.cancel()
-        observer = nil
+        presentation?.cancel()
+        presentation = nil
         let completion = callback
         callback = nil
         active = nil

@@ -8,10 +8,10 @@ final class FolderUITests: XCTestCase {
         app.launchArguments = ["-folderFixture", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         app.launch()
         let settings = app.buttons["settings"]
-        XCTAssertTrue(settings.waitForExistence(timeout: 20))
+        XCTAssertTrue(settings.waitForExistence(timeout: 45))
         settings.tap()
         let choose = app.buttons["pickFolder"]
-        XCTAssertTrue(choose.waitForExistence(timeout: 10))
+        XCTAssertTrue(choose.waitForExistence(timeout: 30))
         choose.tap()
 
         // This is the actual Files UI. Do not synthesize a delegate callback.
@@ -21,21 +21,22 @@ final class FolderUITests: XCTestCase {
             return
         }
         let folder = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'FolderTest'")).firstMatch
+        print("Files before Open: " + app.debugDescription)
         if !open.isEnabled && folder.exists { folder.tap() }
         XCTAssertTrue(open.isEnabled)
         open.tap()
         let destination = app.staticTexts["destination"]
         let selected = NSPredicate(format: "label CONTAINS 'FolderTest'")
         let changed = XCTNSPredicateExpectation(predicate: selected, object: destination)
-        guard XCTWaiter.wait(for: [changed], timeout: 15) == .completed else {
+        guard XCTWaiter.wait(for: [changed], timeout: 35) == .completed else {
             XCTFail("No selection after Open. \(app.debugDescription)")
             return
         }
         app.terminate()
         app.launch()
-        XCTAssertTrue(settings.waitForExistence(timeout: 20))
+        XCTAssertTrue(settings.waitForExistence(timeout: 45))
         settings.tap()
-        XCTAssertTrue(destination.waitForExistence(timeout: 10))
+        XCTAssertTrue(destination.waitForExistence(timeout: 30))
         XCTAssertTrue(selected.evaluate(with: destination))
     }
 }

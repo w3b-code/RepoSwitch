@@ -389,7 +389,9 @@ final class Repos: ObservableObject {
         do {
             url = try result.get()
         } catch {
-            if (error as? CocoaError)?.code != .userCancelled {
+            if (error as? CocoaError)?.code == .fileReadUnknown {
+                selectionError = "Система вернула пустой список папок. Попробуйте «Спрашивать каждый раз»."
+            } else if (error as? CocoaError)?.code != .userCancelled {
                 selectionError = "«Файлы» не вернули папку. Выберите «Спрашивать каждый раз», чтобы сохранить файл через кнопку «Сохранить»."
             }
             return
