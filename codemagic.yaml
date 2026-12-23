@@ -1,0 +1,131 @@
+# Manual, unsigned build alternative. No signing identities, secrets, or publishing.
+# Keep the acceptance gate aligned with .github/workflows/iphone.yml.
+workflows:
+  reposwitch_unsigned:
+    name: RepoSwitch unsigned iPhone (Xcode 26.2)
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: '26.2'
+    scripts:
+      - name: Test, archive, validate real Files flows, and package unsigned IPA
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          export DEVELOPER_DIR=/Applications/Xcode-26.2.app/Contents/Developer
+          work="$(mktemp -d "${TMPDIR:-/tmp}/reposwitch-codemagic.XXXXXX")"
+          artifact="$CM_BUILD_DIR/build/codemagic-output/RepoSwitch-1.3.5-unsigned.ipa"
+          # This exact path belongs exclusively to this ephemeral build output.
+          # Do not let a cached/previous artifact survive any failing check.
+          rm -f "$artifact"
+          trap 'rm -rf "$work"' EXIT
+
+          echo 'Checking selected Xcode and iOS SDKs'
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version | grep -Fx 'Xcode 26.2'
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = '26.2'
+          test "$(xcrun --sdk iphonesimulator --show-sdk-version)" = '26.2'
+          device=$(xcrun simctl list devices available --json | python3 -c '
+          import json, sys
+          runtime = "com.apple.CoreSimulator.SimRuntime.iOS-26-2"
+          devices = json.load(sys.stdin)["devices"].get(runtime, [])
+          iphones = [d for d in devices if d.get("isAvailable") and d["name"].startswith("iPhone")]
+          if not iphones:
+              sys.exit("No available iPhone with iOS 26.2 on this runner image")
+          chosen = next((d for d in iphones if d["name"] == "iPhone 17"), iphones[0])
+          print(chosen["udid"])
+          ')
+
+          echo 'Checking source syntax, GitHub transport, real URLSession progress and Files integration'
+          xcrun swiftc -parse Sources/*.swift
+          xcrun swiftc -swift-version 5 -parse-as-library Sources/GitHub.swift Sources/DownloadFolder.swift Sources/Repos.swift Sources/Vault.swift Tests/Smoke.swift -o "$work/repo-tests"
+          python3 Tests/Progress.py "$work/repo-tests"
+
+          echo 'Checking generated Xcode project and source Info.plist'
+          python3 tools/project.py
+          git diff --exit-code -- RepoSwitch.xcodeproj
+          plutil -lint Info.plist
+
+          echo 'Building unsigned arm64 iPhone archive'
+          xcodebuild -project RepoSwitch.xcodeproj -scheme RepoSwitch \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -archivePath "$work/RepoSwitch.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= archive
+          app="$work/RepoSwitch.xcarchive/Products/Applications/RepoSwitch.app"
+          /usr/libexec/PlistBuddy -c 'Print :DTPlatformName' "$app/Info.plist" | grep -qx iphoneos
+          lipo "$app/RepoSwitch" -verify_arch arm64
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist" | grep -qx 1.3.5
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist" | grep -qx 11
+          /usr/libexec/PlistBuddy -c 'Print :UIFileSharingEnabled' "$app/Info.plist" | grep -qx true
+          /usr/libexec/PlistBuddy -c 'Print :LSSupportsOpeningDocumentsInPlace' "$app/Info.plist" | grep -qx true
+
+          echo 'Testing real Files folder grants, save and cancellation'
+          # Codemagic may already have the selected device booted.
+          xcrun simctl boot "$device" || true
+          xcrun simctl bootstatus "$device" -b
+          args=(-project RepoSwitch.xcodeproj -scheme RepoSwitch
+            -destination "platform=iOS Simulator,id=$device" -derivedDataPath "$work/test-build"
+            -parallel-testing-enabled NO -configuration Debug)
+          xcodebuild "${args[@]}" build-for-testing
+
+          # Give Files a genuine second app's local directory. Simulator only;
+          # this helper and test payload are never included in the IPA.
+          helper="$work/StorageFixture.app"
+          ditto "$work/test-build/Build/Products/Debug-iphonesimulator/RepoSwitch.app" "$helper"
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier io.reposwitch.storagefixture' "$helper/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleDisplayName StorageFixture' "$helper/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleName StorageFixture' "$helper/Info.plist"
+          codesign --force --deep --sign - "$helper"
+          xcrun simctl install "$device" "$helper"
+          fixture=$(xcrun simctl get_app_container "$device" io.reposwitch.storagefixture data)
+          mkdir -p "$fixture/Documents/ExternalFolderTest" "$fixture/Documents/AskExportTarget"
+          printf 'Explicit export fixture' > "$fixture/Documents/AskExportTarget/marker.txt"
+          printf 'Folder selection fixture' > "$fixture/Documents/ExternalFolderTest/marker.txt"
+          xcrun simctl launch "$device" io.reposwitch.storagefixture
+
+          # On failure, print only known synthetic filenames as diagnostics.
+          if ! xcodebuild "${args[@]}" test-without-building; then
+            testapp=$(xcrun simctl get_app_container "$device" io.reposwitch.mobile data || true)
+            if [ -n "$testapp" ]; then
+              for name in RepoSwitchSaveTest.txt RepoSwitchCancelTest.txt; do
+                printf 'Fixture %s, final files in app Documents: ' "$name"
+                find "$testapp/Documents" -name "$name" -type f | wc -l
+                printf 'Fixture %s, remaining app-owned staging: ' "$name"
+                find "$testapp/tmp/RepoSwitch-PendingExports-v1" -name "$name" -type f 2>/dev/null | wc -l || true
+              done
+            fi
+            exit 65
+          fi
+          testapp=$(xcrun simctl get_app_container "$device" io.reposwitch.mobile data)
+          python3 - "$testapp" "$fixture" <<'PY'
+          from pathlib import Path
+          import sys
+          app, helper = map(Path, sys.argv[1:])
+          own = app / 'Documents'
+          shared = helper / 'Documents' / 'ExternalFolderTest'
+          # One final output for the explicit Files export and one later,
+          # separate transfer straight to the persisted external directory.
+          exported = helper / 'Documents' / 'AskExportTarget' / 'RepoSwitchSaveTest.txt'
+          fixed = shared / 'RepoSwitchSaveTest.txt'
+          assert exported.read_bytes() == b'hello'
+          assert fixed.read_bytes() == b'hello'
+          assert set((helper/'Documents').rglob('RepoSwitchSaveTest*.txt')) == {exported, fixed}
+          assert not list(own.rglob('RepoSwitchSaveTest*.txt')), 'unexpected persistent app copy'
+          assert not list(own.rglob('RepoSwitchCancelTest*.txt'))
+          assert not list((helper/'Documents').rglob('RepoSwitchCancelTest*.txt'))
+          assert not list((app/'tmp/RepoSwitch-PendingExports-v1').glob('*'))
+          print('PASS: one file per save, zero on cancel, external bookmark after relaunch, no export staging left.')
+          PY
+
+          # Only after the UI tests and independent filesystem oracle pass,
+          # produce the single downloadable, unsigned arm64 IPA.
+          echo 'Packaging verified unsigned IPA'
+          mkdir -p "$work/package/Payload"
+          ditto "$app" "$work/package/Payload/RepoSwitch.app"
+          (cd "$work/package" && zip -qry "$work/RepoSwitch-1.3.5-unsigned.ipa" Payload)
+          unzip -tq "$work/RepoSwitch-1.3.5-unsigned.ipa"
+          mkdir -p "$(dirname "$artifact")"
+          mv "$work/RepoSwitch-1.3.5-unsigned.ipa" "$artifact"
+    artifacts:
+      - build/codemagic-output/RepoSwitch-1.3.5-unsigned.ipa
