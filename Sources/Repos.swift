@@ -21,16 +21,15 @@ struct DownloadChoice: Identifiable {
 
 struct DownloadStatus {
     enum Phase {
-        case loading, saving, finished(URL?), failed, empty
+        case loading, saving, exporting(PendingExport), finished(URL?), failed, empty
 
         var saving: Bool {
-            if case .saving = self { return true }
-            return false
+            switch self { case .saving, .exporting: return true; default: return false }
         }
 
         var active: Bool {
             switch self {
-            case .loading, .saving: return true
+            case .loading, .saving, .exporting: return true
             default: return false
             }
         }
@@ -42,7 +41,6 @@ struct DownloadStatus {
     var message: String
     var phase: Phase = .loading
     var progress: DownloadProgress?
-    var requestExport = false
 }
 
 @MainActor
@@ -73,6 +71,11 @@ final class Repos: ObservableObject {
     @Published private(set) var releaseFileErrors: [ReleaseKey: String] = [:]
     @Published var downloadChoice: DownloadChoice?
     @Published private(set) var download: DownloadStatus?
+    private var exportBeingPresented: UUID?
+    var pendingExportID: UUID? {
+        guard case .exporting? = download?.phase else { return nil }
+        return download?.id
+    }
     private var transfer: Task<Void, Never>?
     var downloadBusy: Bool { checkingFolder || download?.phase.active == true || downloadChoice != nil }
     var savingFile: Bool { download?.phase.saving == true }
@@ -89,6 +92,8 @@ final class Repos: ObservableObject {
     private let defaults: UserDefaults
     private let readToken: () throws -> String?
     private let documents: URL?
+    private let folderAccess: SharedFolderAccess
+    private static let lastFixedKey = "download-destination-last-fixed.v1"
     private static let key = "favorite-repositories.v1"
     private static let locksKey = "repository-visibility-locks.v1"
     private static let folderKey = "download-destination-bookmark.v1"
@@ -99,11 +104,14 @@ final class Repos: ObservableObject {
 
     init(api: GitHub = .live, defaults: UserDefaults = .standard,
          readToken: @escaping () throws -> String? = Vault.get,
-         documents: URL? = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first) {
+         documents: URL? = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first,
+         folderAccess: SharedFolderAccess = .live) {
         self.api = api
         self.defaults = defaults
         self.readToken = readToken
         self.documents = documents
+        self.folderAccess = folderAccess
+        PendingExport.prepareForLaunch()
         entries = defaults.data(forKey: Self.key)
             .flatMap { try? JSONDecoder().decode([SavedRepo].self, from: $0) } ?? []
         locks = RepoLocks.restore(defaults.data(forKey: Self.locksKey))
@@ -400,20 +408,28 @@ final class Repos: ObservableObject {
         checkingFolder = true
         defer { checkingFolder = false }
         let documents = self.documents
+        let access = self.folderAccess
         do {
             // File providers can block while resolving bookmarks. Keep their
             // work off the UI thread, after Files has dismissed its picker.
             let choice = try await Task.detached(priority: .userInitiated) {
-                try DownloadDestination.selecting(url, documents: documents, pickerGrant: pickerGrant)
+                try DownloadDestination.selecting(url, documents: documents, access: access, pickerGrant: pickerGrant)
             }.value
             try storeDestination(choice)
         } catch {
-            selectionError = "Нет доступа к этой папке для записи. Выберите другую папку или создайте подпапку в «Загрузках». Текущая настройка сохранена."
+            selectionError = (error as? FolderFailure)?.errorDescription ?? "Не удалось открыть выбранную папку. Проверьте доступ в «Файлах» и выберите её заново. Настройка не изменена."
         }
     }
 
     private func storeDestination(_ choice: DownloadDestination) throws {
-        defaults.set(try choice.encoded(), forKey: Self.folderKey)
+        let encoded = try choice.encoded()
+        if choice == .askEveryTime, downloadDestination != .askEveryTime {
+            // Keep a previous local subfolder or external bookmark across mode changes.
+            defaults.set(defaults.data(forKey: Self.folderKey), forKey: Self.lastFixedKey)
+        } else if choice != .askEveryTime {
+            defaults.set(encoded, forKey: Self.lastFixedKey)
+        }
+        defaults.set(encoded, forKey: Self.folderKey)
         downloadDestination = choice
         downloadFolderProblem = nil
         selectionError = nil
@@ -425,16 +441,43 @@ final class Repos: ObservableObject {
         catch { selectionError = "Не удалось сохранить настройку." }
     }
 
+    func useFixedDestination() {
+        guard !downloadBusy, downloadDestination == .askEveryTime else { return }
+        let fixed = DownloadDestination.restore(defaults.data(forKey: Self.lastFixedKey))
+        // Preserve invalid data and require re-selection instead of silently
+        // saving a user's private file to a different directory.
+        if fixed == .invalidBookmark {
+            defaults.set(defaults.data(forKey: Self.lastFixedKey), forKey: Self.folderKey)
+            downloadDestination = fixed
+            downloadFolderProblem = RepoError.downloadFolderAccess.errorDescription
+        } else if fixed != .askEveryTime {
+            do { try storeDestination(fixed) }
+            catch { selectionError = "Не удалось восстановить папку." }
+        }
+    }
+
+    func takeExportForPresentation(id: UUID) -> URL? {
+        guard download?.id == id, exportBeingPresented != id,
+              case .exporting(let pending)? = download?.phase else { return nil }
+        exportBeingPresented = id
+        return pending.file
+    }
+
     func finishExport(id: UUID, result: Result<URL, Error>) {
-        guard download?.id == id, case .finished(let file)? = download?.phase, let file else { return }
-        download?.requestExport = false
+        guard download?.id == id, exportBeingPresented == id,
+              case .exporting(let pending)? = download?.phase else { return }
+        defer { pending.discard() }
+        exportBeingPresented = nil
         switch result {
-        case .success(let target):
-            download?.message = "Копия сохранена · " + target.lastPathComponent
-        case .failure(let error):
-            let cancelled = (error as? CocoaError)?.code == .userCancelled
-            let reason = cancelled ? "Сохранение копии отменено." : "Не удалось подтвердить сохранение копии."
-            download?.message = reason + " Файл остался в RepoSwitch · " + file.lastPathComponent
+        case .success(let target) where target.isFileURL && target.standardizedFileURL != pending.file.standardizedFileURL:
+            download?.phase = .finished(nil)
+            download?.message = "Сохранено в «Файлы» · " + target.lastPathComponent
+        case .failure(let error) where (error as? CocoaError)?.code == .userCancelled:
+            download?.phase = .empty
+            download?.message = "Сохранение отменено. Файл не сохранён."
+        default:
+            download?.phase = .failed
+            download?.message = "«Файлы» не подтвердили сохранение. Попробуйте снова."
         }
     }
 
@@ -500,8 +543,9 @@ final class Repos: ObservableObject {
 
                 let destination = downloadDestination
                 let documents = self.documents
+                let access = self.folderAccess
                 download?.message = "Подготовка · \(file.name)"
-                try await Task.detached(priority: .utility) { try destination.validate(documents: documents) }.value
+                try await Task.detached(priority: .utility) { try destination.validate(access: access, documents: documents) }.value
                 guard download?.id == status.id else { return }
                 downloadFolderProblem = nil
                 download?.message = file.name
@@ -515,26 +559,34 @@ final class Repos: ObservableObject {
                 }
                 defer { try? FileManager.default.removeItem(at: temporary) }
                 guard download?.id == status.id else { return }
-                guard let documents else {
-                    throw RepoError.downloadStorage
-                }
-                let folder = documents.appendingPathComponent("Downloads", isDirectory: true)
                 download?.progress = nil
                 download?.phase = .saving
                 download?.message = "Сохраняем \(file.name)…"
+                if destination == .askEveryTime {
+                    let staged = try await Task.detached(priority: .utility) {
+                        try PendingExport(temporary: temporary, name: file.name)
+                    }.value
+                    guard download?.id == status.id else { staged.discard(); return }
+                    download?.message = "Выберите место в «Файлах» · " + file.name
+                    download?.phase = .exporting(staged)
+                    return
+                }
+                guard let documents else { throw RepoError.downloadStorage }
+                let folder = documents.appendingPathComponent("Downloads", isDirectory: true)
                 let saved = try await Task.detached(priority: .utility) {
-                    try destination.save(temporary: temporary, name: file.name, appDirectory: folder)
+                    try destination.save(temporary: temporary, name: file.name, appDirectory: folder, access: access)
                 }.value
                 guard download?.id == status.id else { return }
                 download?.message = "Скачано · \(saved.url.lastPathComponent)\n\(saved.label)"
                 download?.phase = .finished(saved.inAppFolder ? saved.url : nil)
-                download?.requestExport = destination == .askEveryTime
             } catch {
                 guard download?.id == status.id else { return }
                 download?.progress = nil
                 download?.message = Self.downloadError(error)
                 download?.phase = .failed
-                if let problem = error as? RepoError, case .downloadFolderAccess = problem {
+                if error is FolderFailure {
+                    downloadFolderProblem = Self.downloadError(error)
+                } else if let problem = error as? RepoError, case .downloadFolderAccess = problem {
                     downloadFolderProblem = Self.downloadError(error)
                 }
             }
@@ -543,6 +595,7 @@ final class Repos: ObservableObject {
 
     private static func downloadError(_ error: Error) -> String {
         // Do not expose signed storage URLs from transport/decoding errors.
+        if let folder = error as? FolderFailure { return folder.errorDescription ?? "Папка недоступна." }
         if let problem = error as? RepoError { return problem.errorDescription ?? "Не удалось скачать файл." }
         return "Не удалось скачать файл. Проверьте соединение и попробуйте ещё раз."
     }

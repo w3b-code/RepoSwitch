@@ -15,7 +15,7 @@ enum RepositoryPanel: String, CaseIterable, Hashable {
 }
 
 struct ContentView: View {
-    @StateObject private var model = Repos()
+    @StateObject private var model = Repos.forAppLaunch()
     @State private var adding = false
     @State private var settings = false
     @State private var search = ""
@@ -71,9 +71,7 @@ struct ContentView: View {
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if let status = model.download {
-                    TransferBar(status: status, dismiss: model.dismissDownload) {
-                        exportCopy(status)
-                    }
+                    TransferBar(status: status, dismiss: model.dismissDownload)
                 }
             }
             .navigationTitle("RepoSwitch")
@@ -112,15 +110,9 @@ struct ContentView: View {
             }
         }
         .background(FilesAnchor(presenter: files))
-        .onChange(of: model.download?.requestExport) { requested in
-            if requested == true, let status = model.download { exportCopy(status) }
-        }
-    }
-
-    private func exportCopy(_ status: DownloadStatus) {
-        guard case .finished(let file) = status.phase, let file else { return }
-        files.export(file) { [weak model] result in
-            model?.finishExport(id: status.id, result: result)
+        .task(id: model.pendingExportID) {
+            guard let id = model.pendingExportID, let file = model.takeExportForPresentation(id: id) else { return }
+            files.export(file) { [weak model] result in model?.finishExport(id: id, result: result) }
         }
     }
 
@@ -201,6 +193,7 @@ struct ContentView: View {
             }
             .buttonStyle(.plain)
             .disabled(!model.hasToken)
+            .accessibilityIdentifier("expand-\(repo.id)")
             .accessibilityLabel((expanded.contains(repo.id) ? "Скрыть Actions и Releases " : "Показать Actions и Releases ") + repo.name)
             HStack(spacing: 6) {
                 if let state {
@@ -428,6 +421,7 @@ struct ContentView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityIdentifier("release-\(release.id)")
                 .accessibilityValue(isExpanded ? "Файлы показаны" : "Файлы скрыты")
                 if let link = release.link(repo: repo) {
                     Link(destination: link) {
@@ -497,6 +491,7 @@ struct ContentView: View {
                     .buttonStyle(.plain)
                     .disabled(model.downloadBusy)
                     .opacity(model.downloadBusy && !active ? 0.45 : 1)
+                    .accessibilityIdentifier("asset-\(asset.assetID)")
                     .accessibilityLabel("Скачать \(asset.name), \(asset.displaySize)")
                 }
             } else {
@@ -628,64 +623,46 @@ struct ContentView: View {
         }
     }
 
-    private func destinationButton(_ title: String, icon: String, destination: DownloadDestination) -> some View {
-        Button {
-            model.useBuiltInDestination(destination)
-        } label: {
-            HStack {
-                Label(title, systemImage: icon)
-                Spacer()
-                if model.downloadDestination == destination {
-                    Image(systemName: "checkmark").accessibilityLabel("Выбрано")
-                }
-            }
-        }
-        .disabled(model.downloadBusy)
-    }
-
     private var folderSettings: some View {
-        Section {
-            destinationButton("RepoSwitch → Downloads", icon: "folder", destination: .appFolder)
-            destinationButton("Папка RepoSwitch", icon: "iphone", destination: .appRoot)
-            Button {
-                files.chooseFolder(completion: model.receivedFolder)
-            } label: {
-                HStack {
-                    Label("Выбрать папку в «Файлах»", systemImage: "folder.badge.plus")
-                    Spacer()
-                    if model.checkingFolder { ProgressView() }
-                    else if model.downloadDestination.isShared || isLocalSubfolder {
-                        Image(systemName: "checkmark").accessibilityLabel("Выбрано")
-                    }
-                }
+        Section("Сохранение файлов") {
+            Picker("Место сохранения", selection: Binding(
+                get: { model.downloadDestination == .askEveryTime },
+                set: { ask in
+                    if ask { model.useBuiltInDestination(.askEveryTime) }
+                    else { model.useFixedDestination() }
+                })) {
+                Text("В папку").tag(false)
+                Text("Спрашивать каждый раз").tag(true)
             }
-            .accessibilityIdentifier("pickFolder")
-            .disabled(model.downloadBusy)
-            destinationButton("Спрашивать каждый раз", icon: "square.and.arrow.down", destination: .askEveryTime)
+            .pickerStyle(.segmented)
+            .disabled(model.downloadBusy || files.presenting)
+            if model.downloadDestination != .askEveryTime {
+                Button {
+                    files.chooseFolder(completion: model.receivedFolder)
+                } label: {
+                    HStack {
+                        Image(systemName: "folder").foregroundStyle(Color.accentColor)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Папка загрузок").font(.caption).foregroundStyle(.secondary)
+                            Text(model.downloadDestination.label).foregroundStyle(.primary)
+                                .accessibilityIdentifier("destination")
+                        }
+                        Spacer()
+                        if model.checkingFolder { ProgressView() }
+                        else { Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary) }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("pickFolder")
+                .accessibilityLabel("Папка загрузок")
+                .accessibilityValue(model.downloadDestination.label)
+                .disabled(model.downloadBusy || files.presenting)
+            }
             if let error = model.selectionError ?? model.downloadFolderProblem {
                 Text(error).font(.footnote).foregroundStyle(.red)
             }
-        } header: {
-            Text("Папка загрузок")
-        } footer: {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(model.downloadDestination.label).fontWeight(.medium).accessibilityIdentifier("destination")
-                if model.checkingFolder {
-                    Text("Проверяем доступ к папке…")
-                } else if model.downloadBusy {
-                    Text("Папку можно сменить после завершения загрузки.")
-                } else if model.downloadDestination == .askEveryTime {
-                    Text("После скачивания выберите «Загрузки» и нажмите «Сохранить». Оригинал останется в RepoSwitch → Downloads.")
-                } else {
-                    Text("Чтобы выбрать «Загрузки», зайдите в папку и нажмите «Открыть». Если кнопка не работает, выберите «Спрашивать каждый раз».")
-                }
-            }
         }
-    }
-
-    private var isLocalSubfolder: Bool {
-        if case .local = model.downloadDestination { return true }
-        return false
     }
 
     private var settingsView: some View {
@@ -837,7 +814,6 @@ private struct ActionRunRow: View {
 private struct TransferBar: View {
     let status: DownloadStatus
     let dismiss: () -> Void
-    let exportCopy: () -> Void
 
     var body: some View {
         VStack(spacing: 0) {
@@ -845,7 +821,7 @@ private struct TransferBar: View {
             HStack(spacing: 10) {
                 Group {
                     switch status.phase {
-                    case .loading, .saving:
+                    case .loading, .saving, .exporting:
                         if status.progress == nil { ProgressView() }
                         else { Image(systemName: "arrow.down.circle.fill").foregroundStyle(Color.accentColor) }
                     case .finished: Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
@@ -875,6 +851,7 @@ private struct TransferBar: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("transferMessage")
                 if case .finished(let file) = status.phase, let file {
                     ShareLink(item: file) {
                         Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
@@ -891,16 +868,44 @@ private struct TransferBar: View {
                 }
             }
             .padding(.leading, 16).padding(.trailing, 6).padding(.vertical, 10)
-            if case .finished(.some) = status.phase {
-                Button(action: exportCopy) {
-                    Label("Сохранить копию в «Файлы»", systemImage: "folder")
-                        .font(.subheadline.weight(.medium))
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .padding(.horizontal, 12).padding(.bottom, 4)
-            }
         }
         .background(.regularMaterial)
+    }
+}
+
+
+extension Repos {
+    @MainActor static func forAppLaunch() -> Repos {
+        #if targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("-downloadFixture") {
+            // No token, network request or test repository is used on a device.
+            let api = GitHub(transport: { request in
+                guard let url = request.url else { throw RepoError.unclear }
+                let body: String
+                switch url.path {
+                case "/user": body = "{}"
+                case "/repos/fixture/demo": body = #"{"id":7,"full_name":"fixture/demo","visibility":"private","archived":false}"#
+                case "/repos/fixture/demo/actions/runs": body = #"{"workflow_runs":[]}"#
+                case "/repos/fixture/demo/releases": body = #"[{"id":55,"tag_name":"v1","name":"Fixture","draft":false,"prerelease":false,"assets":[{"id":12,"name":"RepoSwitchSaveTest.txt","size":5,"state":"uploaded","content_type":"text/plain"},{"id":13,"name":"RepoSwitchCancelTest.txt","size":5,"state":"uploaded","content_type":"text/plain"}]}]"#
+                case "/repos/fixture/demo/releases/latest": body = #"{"id":55}"#
+                default: throw RepoError.unclear
+                }
+                return (Data(body.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }, downloadTransport: { request, progress in
+                guard let url = request.url, ["/repos/fixture/demo/releases/assets/12","/repos/fixture/demo/releases/assets/13"].contains(url.path) else { throw RepoError.unclear }
+                let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                try Data("hello".utf8).write(to: file)
+                progress(5, 5)
+                return (file, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                                              headerFields: ["Content-Type":"text/plain"])!)
+            })
+            let model = Repos(api: api, defaults: UserDefaults(suiteName: "RepoSwitch.UITests.Transfer")!,
+                              readToken: { "github_pat_mock_only_uitest_noncredential" })
+            model.entries = [SavedRepo(id: 7, name: "fixture/demo")]
+            if ProcessInfo.processInfo.arguments.contains("-askFixture") { model.useBuiltInDestination(.askEveryTime) }
+            return model
+        }
+        #endif
+        return Repos()
     }
 }

@@ -36,7 +36,7 @@ for flavor in ('project', 'target', 'ui'):
     for config in ('Debug', 'Release'):
         settings = 'ALWAYS_SEARCH_USER_PATHS = NO; SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 16.0; SWIFT_VERSION = 5.0;'
         if flavor == 'target':
-            settings += ' ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_CFBundleDisplayName = RepoSwitch; INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools"; INFOPLIST_KEY_UILaunchScreen_Generation = YES; INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES; PRODUCT_NAME = RepoSwitch; PRODUCT_BUNDLE_IDENTIFIER = "io.reposwitch.mobile"; TARGETED_DEVICE_FAMILY = 1; MARKETING_VERSION = 1.3.4; CURRENT_PROJECT_VERSION = 10; INFOPLIST_FILE = Info.plist;'
+            settings += ' ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_CFBundleDisplayName = RepoSwitch; INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools"; INFOPLIST_KEY_UILaunchScreen_Generation = YES; INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES; PRODUCT_NAME = RepoSwitch; PRODUCT_BUNDLE_IDENTIFIER = "io.reposwitch.mobile"; TARGETED_DEVICE_FAMILY = 1; MARKETING_VERSION = 1.3.5; CURRENT_PROJECT_VERSION = 11; INFOPLIST_FILE = Info.plist;'
         if flavor == 'ui':
             settings += ' GENERATE_INFOPLIST_FILE = YES; PRODUCT_NAME = FolderUITests; PRODUCT_BUNDLE_IDENTIFIER = "io.reposwitch.mobile.uitests"; TARGETED_DEVICE_FAMILY = 1; TEST_TARGET_NAME = RepoSwitch;'
         if config == 'Debug':

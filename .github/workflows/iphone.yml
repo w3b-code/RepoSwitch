@@ -52,16 +52,16 @@ jobs:
           app="$RUNNER_TEMP/RepoSwitch.xcarchive/Products/Applications/RepoSwitch.app"
           /usr/libexec/PlistBuddy -c 'Print :DTPlatformName' "$app/Info.plist" | grep -qx iphoneos
           lipo "$app/RepoSwitch" -verify_arch arm64
-          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist" | grep -qx 1.3.4
-          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist" | grep -qx 10
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist" | grep -qx 1.3.5
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist" | grep -qx 11
           /usr/libexec/PlistBuddy -c 'Print :UIFileSharingEnabled' "$app/Info.plist" | grep -qx true
           /usr/libexec/PlistBuddy -c 'Print :LSSupportsOpeningDocumentsInPlace' "$app/Info.plist" | grep -qx true
           ditto "$app" "$RUNNER_TEMP/repo-output/Payload/RepoSwitch.app"
           cd "$RUNNER_TEMP/repo-output"
-          zip -qry RepoSwitch-1.3.4-unsigned.ipa Payload
-          unzip -tq RepoSwitch-1.3.4-unsigned.ipa
-      - name: Choose a folder with the iOS Files picker
-        timeout-minutes: 15
+          zip -qry RepoSwitch-1.3.5-unsigned.ipa Payload
+          unzip -tq RepoSwitch-1.3.5-unsigned.ipa
+      - name: Test real Files folder grants, save and cancellation
+        timeout-minutes: 20
         run: |
           set -euo pipefail
           if [ -d /Applications/Xcode_26.2.app ]; then
@@ -76,11 +76,43 @@ jobs:
                      for item in devices[runtime] if item["name"].startswith("iPhone")))
           ')
           xcrun simctl boot "$device"
-          xcodebuild -project RepoSwitch.xcodeproj -scheme RepoSwitch \
-            -destination "platform=iOS Simulator,id=$device" \
-            -parallel-testing-enabled NO -configuration Debug test
+          xcrun simctl bootstatus "$device" -b
+          args=(-project RepoSwitch.xcodeproj -scheme RepoSwitch
+            -destination "platform=iOS Simulator,id=$device" -derivedDataPath "$RUNNER_TEMP/test-build"
+            -parallel-testing-enabled NO -configuration Debug)
+          xcodebuild "${args[@]}" build-for-testing
+          # Give Files a genuine second app's local directory. Simulator only;
+          # this helper and test payload are never included in the IPA.
+          helper="$RUNNER_TEMP/StorageFixture.app"
+          ditto "$RUNNER_TEMP/test-build/Build/Products/Debug-iphonesimulator/RepoSwitch.app" "$helper"
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier io.reposwitch.storagefixture' "$helper/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleDisplayName StorageFixture' "$helper/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleName StorageFixture' "$helper/Info.plist"
+          codesign --force --deep --sign - "$helper"
+          xcrun simctl install "$device" "$helper"
+          fixture=$(xcrun simctl get_app_container "$device" io.reposwitch.storagefixture data)
+          mkdir -p "$fixture/Documents/ExternalFolderTest"
+          printf 'Folder selection fixture' > "$fixture/Documents/ExternalFolderTest/marker.txt"
+          xcrun simctl launch "$device" io.reposwitch.storagefixture
+          xcodebuild "${args[@]}" test-without-building
+          app=$(xcrun simctl get_app_container "$device" io.reposwitch.mobile data)
+          python3 - "$app" "$fixture" <<'PY'
+          from pathlib import Path
+          import sys
+          app, helper = map(Path, sys.argv[1:])
+          own = app / 'Documents'
+          shared = helper / 'Documents' / 'ExternalFolderTest'
+          # One final output for the explicit Files export and one later,
+          # separate transfer straight to the persisted external directory.
+          assert (own/'ExportFixture/RepoSwitchSaveTest.txt').read_bytes() == b'hello'
+          assert (shared/'RepoSwitchSaveTest.txt').read_bytes() == b'hello'
+          assert list(own.rglob('RepoSwitchSaveTest*.txt')) == [own/'ExportFixture/RepoSwitchSaveTest.txt']
+          assert not list(own.rglob('RepoSwitchCancelTest*.txt'))
+          assert not list((app/'tmp/RepoSwitch-PendingExports-v1').glob('*'))
+          print('PASS: one file per save, zero on cancel, external bookmark after relaunch, no export staging left.')
+          PY
       - uses: actions/upload-artifact@v4
         with:
-          name: RepoSwitch-1.3.4-unsigned
-          path: ${{ runner.temp }}/repo-output/RepoSwitch-1.3.4-unsigned.ipa
+          name: RepoSwitch-1.3.5-unsigned
+          path: ${{ runner.temp }}/repo-output/RepoSwitch-1.3.5-unsigned.ipa
           if-no-files-found: error

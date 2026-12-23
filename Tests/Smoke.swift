@@ -304,22 +304,52 @@ struct Tests {
         model.prepareDownloads(repo: repo, runID: 99)
         precondition(model.isDownloading(repo, .asset(file.id)) && model.downloadChoice == nil)
         await model.waitForDownload()
-        guard case .finished(let saved)? = model.download?.phase, let saved else { throw TestFailure.expectedFailure }
+        guard let id = model.pendingExportID, let saved = model.takeExportForPresentation(id: id) else {
+            throw TestFailure.expectedFailure
+        }
         let bytes = try Data(contentsOf: saved)
+        let defaultCopy = root.appendingPathComponent("Downloads/app.ipa")
         precondition(bytes == Data("asset".utf8) && saved.lastPathComponent == "app.ipa")
-        precondition(!model.downloadBusy && model.download?.message.contains("Downloads") == true)
-        guard let id = model.download?.id else { throw TestFailure.expectedFailure }
-        precondition(model.download?.requestExport == true)
+        precondition(model.downloadBusy && !FileManager.default.fileExists(atPath: defaultCopy.path))
+        precondition(model.takeExportForPresentation(id: id) == nil)
         model.finishExport(id: UUID(), result: .failure(CocoaError(.userCancelled)))
-        precondition(model.download?.requestExport == true)
+        precondition(model.pendingExportID == id)
         model.finishExport(id: id, result: .failure(CocoaError(.userCancelled)))
-        precondition(model.download?.requestExport == false && FileManager.default.fileExists(atPath: saved.path))
-        model.finishExport(id: id, result: .success(saved))
-        precondition(model.download?.message.contains("Копия сохранена") == true)
+        precondition(model.pendingExportID == nil && !model.downloadBusy && !FileManager.default.fileExists(atPath: saved.path))
+        let cancelledMessage = model.download?.message
+        model.finishExport(id: id, result: .success(defaultCopy))
+        precondition(model.download?.message == cancelledMessage && !FileManager.default.fileExists(atPath: defaultCopy.path))
+        let userFolder = root.deletingLastPathComponent().appendingPathComponent("Export-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: userFolder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: userFolder) }
+        let final = userFolder.appendingPathComponent("app.ipa")
+        for succeeds in [true, false] {
+            model.downloadReleaseAsset(file, repo: repo, release: release)
+            await model.waitForDownload()
+            guard let next = model.pendingExportID, let staged = model.takeExportForPresentation(id: next) else {
+                throw TestFailure.expectedFailure
+            }
+            if succeeds {
+                try FileManager.default.copyItem(at: staged, to: final) // emulate Files' actual export
+                model.finishExport(id: next, result: .success(final))
+                guard case .finished(nil)? = model.download?.phase else { throw TestFailure.expectedFailure }
+            } else {
+                model.finishExport(id: next, result: .failure(TestFailure.expectedFailure))
+                guard case .failed? = model.download?.phase else { throw TestFailure.expectedFailure }
+            }
+            let finalBytes = try Data(contentsOf: final)
+            precondition(finalBytes == bytes && !FileManager.default.fileExists(atPath: staged.path))
+            precondition(!model.downloadBusy && !FileManager.default.fileExists(atPath: defaultCopy.path))
+        }
+        // Root -> Ask -> fixed must restore the prior directory, not overwrite it.
+        await model.selectDownloadFolder(.success(root))
+        model.useBuiltInDestination(.askEveryTime)
+        model.useFixedDestination()
+        precondition(model.downloadDestination == .appRoot)
         model.useBuiltInDestination(.appFolder)
         model.dismissDownload()
         precondition(model.download == nil)
-        print("PASS: local subdirectory save, symlink rejection, persistent export mode, dismissal keeps original, late results ignored.")
+        print("PASS: named private export, one final file, cancel/error cleanup, single-use callbacks, fixed folder restoration.")
         await tape.configure("normal")
         await model.refreshReleases(repo, force: true)
         precondition(model.releaseFiles[key] == nil)
@@ -660,22 +690,21 @@ struct Tests {
             return bookmark
         }
         let selection = try DownloadDestination.selecting(folder, documents: destination, access: picker)
-        precondition(selection == chosen && started == 2 && stopped == 2)
+        precondition(selection == chosen && started == 1 && stopped == 1)
         started = 0
         stopped = 0
         precondition(picker.begin(folder))
         let held = try DownloadDestination.selecting(folder, documents: destination, access: picker, pickerGrant: true)
-        precondition(held == chosen && started == 2 && stopped == 1)
+        precondition(held == chosen && started == 1 && stopped == 0)
         picker.end(folder)
         precondition(stopped == started)
         let restoredSelection = try DownloadDestination.restore(selection.encoded())
         precondition(restoredSelection == chosen)
-        picker.resolve = { _ in (folder, true) }
-        do {
-            _ = try DownloadDestination.selecting(folder, documents: destination, access: picker)
-            throw TestFailure.expectedFailure
-        } catch RepoError.downloadFolderAccess { }
-        precondition(started == 3 && stopped == 3)
+        // Selection persists the still-granted URL without immediately resolving
+        // it a second time. Later opens independently require a valid bookmark.
+        picker.resolve = { _ in throw TestFailure.expectedFailure }
+        let fresh = try DownloadDestination.selecting(folder, documents: destination, access: picker)
+        precondition(fresh == chosen && started == 2 && stopped == 2)
         started = 0
         stopped = 0
         try chosen.validate(access: granted)
@@ -707,10 +736,21 @@ struct Tests {
             do {
                 _ = try chosen.save(temporary: staged, name: "MustNotSave.zip", appDirectory: destination, access: access)
                 throw TestFailure.expectedFailure
-            } catch RepoError.downloadFolderAccess { }
+            } catch RepoError.downloadFolderAccess { } catch is FolderFailure { }
             precondition(FileManager.default.fileExists(atPath: staged.path))
             precondition(!FileManager.default.fileExists(atPath: destination.appendingPathComponent("MustNotSave.zip").path))
         }
+        var implicit = SharedFolderAccess(resolve: { _ in (folder, false) }, begin: { _ in false },
+                                          end: { _ in preconditionFailure("unacquired scope stopped") })
+        implicit.acceptsImplicitGrant = true
+        implicit.bookmark = { _ in bookmark }
+        let implicitChoice = try DownloadDestination.selecting(folder, documents: destination, access: implicit)
+        try implicitChoice.validate(access: implicit)
+        let implicitTemp = temporaryRoot.appendingPathComponent("implicit.tmp")
+        try Data("implicit".utf8).write(to: implicitTemp)
+        let actual = try implicitChoice.save(temporary: implicitTemp, name: "Implicit.txt", appDirectory: destination, access: implicit)
+        let actualBytes = try Data(contentsOf: actual.url)
+        precondition(actualBytes == Data("implicit".utf8) && !actual.inAppFolder)
         let deleted = temporaryRoot.appendingPathComponent("missing-folder")
         var deletedStopped = false
         let missingFolder = SharedFolderAccess(resolve: { _ in (deleted, false) }, begin: { _ in true },

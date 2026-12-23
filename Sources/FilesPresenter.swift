@@ -6,6 +6,7 @@ import UIKit
 /// and may send the result after the picker is no longer on screen.
 @MainActor
 final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate {
+    @Published private(set) var presenting = false
     weak var anchor: UIView?
     private var active: UIDocumentPickerViewController?
     private var callback: ((Result<URL, Error>) -> Void)?
@@ -31,42 +32,52 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
             completion(.failure(RepoError.downloadStorage))
             return
         }
-        // Exporting a copy works even when a provider won't grant access to
-        // a whole directory. The downloaded original survives cancellation.
+        // The source is in private tmp, never Documents. Files creates the
+        // sole final copy; the model disposes of staging on every outcome.
         let picker = UIDocumentPickerViewController(forExporting: [file], asCopy: true)
+        #if targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("-downloadFixture"),
+           let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let folder = documents.appendingPathComponent("ExportFixture", isDirectory: true)
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            picker.directoryURL = folder
+        }
+        #endif
         present(picker, completion: completion)
     }
 
     private func present(_ picker: UIDocumentPickerViewController,
                          completion: @escaping (Result<URL, Error>) -> Void) {
-        // Only a new user request can supersede an unanswered picker. Files
-        // may take several seconds to return a URL after its UI disappears.
-        if let prior = active, prior.presentingViewController == nil {
-            prior.delegate = nil
-            presentation?.cancel()
-            active = nil
-            callback = nil
-        }
+        // Never discard an earlier callback: before presentation and during
+        // Files dismissal a valid picker also has no presenting controller.
         guard active == nil, let root = anchor?.window?.rootViewController else {
             completion(.failure(RepoError.downloadFolderAccess))
             return
         }
         active = picker
+        presenting = true
         callback = completion
         picker.delegate = self
+        picker.isModalInPresentation = true // Cancel remains available inside Files.
         presentation = Task { [weak self, weak picker, weak root] in
-            guard let root, let picker else { return }
-            // The archive selection sheet may still be animating out.
-            for _ in 0..<20 where root.presentedViewController != nil {
+            guard let picker else { return }
+            guard let root else { self?.finish(picker, .failure(RepoError.downloadFolderAccess)); return }
+            // Use this scene's visible presenter. If the artifact chooser is
+            // still dismissing, wait for that transition rather than dropping
+            // the request or presenting behind another controller.
+            for _ in 0..<40 {
+                guard !Task.isCancelled, self?.active === picker else { return }
+                var host = root
+                while let next = host.presentedViewController, !next.isBeingDismissed { host = next }
+                if host.presentedViewController == nil, !host.isBeingPresented, !host.isBeingDismissed,
+                   host.transitionCoordinator == nil, host.viewIfLoaded?.window != nil {
+                    host.view.endEditing(true)
+                    host.present(picker, animated: true)
+                    return
+                }
                 do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
             }
-            guard self?.active === picker else { return }
-            guard root.presentedViewController == nil, root.viewIfLoaded?.window != nil else {
-                self?.finish(picker, .failure(RepoError.downloadFolderAccess))
-                return
-            }
-            root.view.endEditing(true)
-            root.present(picker, animated: true)
+            self?.finish(picker, .failure(RepoError.downloadFolderAccess))
             // Keep the delegate and completion alive until UIKit actually
             // reports selection or cancellation. No dismissal timer.
         }
@@ -95,6 +106,7 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
         let completion = callback
         callback = nil
         active = nil
+        presenting = false
         completion?(result)
     }
 }
