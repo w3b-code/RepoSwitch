@@ -316,15 +316,15 @@ final class PendingExport: @unchecked Sendable {
 
 
 /// A missing UIKit delegate is never evidence that a file was successfully
-/// exported. Distinguish an explicit adaptive dismissal from a vanished
-/// picker, retain the save callback during a grace period, and only count
-/// foreground, transition-free observations.
+/// exported. Adaptive dismissal is evidence that presentation happened,
+/// not a document result. Retain the callback during a grace period and
+/// only count foreground, transition-free observations.
 enum FilesPickerFailure: Error {
     case dismissedWithoutResult
 }
 
 struct FilesDismissalMonitor {
-    enum Decision: Equatable { case wait, cancel, unconfirmed, presentationFailed }
+    enum Decision: Equatable { case wait, unconfirmed, presentationFailed }
     private var wasPresented = false
     private var missingSamples = 0
 
@@ -345,6 +345,6 @@ struct FilesDismissalMonitor {
             return missingSamples >= 80 ? .presentationFailed : .wait
         }
         guard missingSamples >= 48 else { return .wait }
-        return adaptiveDismissed ? .cancel : .unconfirmed
+        return .unconfirmed
     }
 }

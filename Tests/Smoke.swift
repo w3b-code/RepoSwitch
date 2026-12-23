@@ -279,16 +279,16 @@ struct Tests {
         }
         precondition(monitor.observe(attached: false, presentationCompleted: true,
             adaptiveDismissed: false, transitioning: false, foreground: true) == .unconfirmed)
-        // An explicit adaptive dismissal yields cancellation, but only
-        // after the same opportunity for the document delegate to reply.
+        // Adaptive dismissal is evidence of prior presentation, even if
+        // present completion was lost. It cannot confirm document cancellation.
         monitor = FilesDismissalMonitor()
         for _ in 0..<47 {
-            precondition(monitor.observe(attached: false, presentationCompleted: true,
+            precondition(monitor.observe(attached: false, presentationCompleted: false,
                 adaptiveDismissed: true, transitioning: false, foreground: true) == .wait)
         }
-        precondition(monitor.observe(attached: false, presentationCompleted: true,
-            adaptiveDismissed: true, transitioning: false, foreground: true) == .cancel)
-        print("PASS: missing Files callback monitor, no premature completion, transition/background grace, unknown vs explicit dismissal.")
+        precondition(monitor.observe(attached: false, presentationCompleted: false,
+            adaptiveDismissed: true, transitioning: false, foreground: true) == .unconfirmed)
+        print("PASS: missing Files callback monitor, no premature completion, transition/background grace, unknown even after adaptive dismissal; true Cancel comes from document delegate.")
     }
 
     @MainActor

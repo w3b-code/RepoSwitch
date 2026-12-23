@@ -99,8 +99,9 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
     }
 
     func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
-        // Only UIKit's dismissal of this exact picker is an explicit cancel.
-        // Leave the normal document-picker result delegate first in priority.
+        // A presentation-level dismissal proves only that this picker was
+        // presented. The document-picker delegate alone can confirm Cancel
+        // or provide the final saved URL.
         guard let picker = active,
               presentationController.presentedViewController === picker else { return }
         adaptiveDismissed = true
@@ -129,9 +130,6 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
                     transitioning: transitioning, foreground: foreground)
                 switch decision {
                 case .wait: break
-                case .cancel:
-                    self?.finish(picker, .failure(CocoaError(.userCancelled)))
-                    return
                 case .unconfirmed:
                     // The view was actually dismissed, but no delegate
                     // confirmed the operation. Do not invent a successful

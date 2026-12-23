@@ -95,11 +95,13 @@ final class FolderUITests: XCTestCase {
         control.tap()
     }
 
-    @MainActor private func chooseExternalExportTarget(_ app: XCUIApplication) {
+    @MainActor private func chooseExternalExportTarget(_ app: XCUIApplication) -> Bool {
         let nav = app.navigationBars["FullDocumentManagerViewControllerNavigationBar"]
         let files = app.otherElements["Browse View (Picker)"]
-        XCTAssertTrue(nav.waitForExistence(timeout: 90))
-        XCTAssertTrue(files.waitForExistence(timeout: 60))
+        guard nav.waitForExistence(timeout: 90), files.waitForExistence(timeout: 60) else {
+            XCTFail("Expected external Files export browser")
+            return false
+        }
         let up = nav.buttons["BackButton"]
         func folderNamed(_ prefix: String) -> XCUIElement {
             // Match the exact semantic approach verified by the external
@@ -118,22 +120,30 @@ final class FolderUITests: XCTestCase {
         // Files remembers its last visited location. Do not blindly tap
         // Back twice; an Intel snapshot can lag after the first transition.
         for _ in 0..<7 {
-            if title.exists { return }
+            if title.exists { return true }
             if target.exists && target.isHittable {
                 tap(target)
-                XCTAssertTrue(title.waitForExistence(timeout: 55), "Expected AskExportTarget title")
-                return
+                let confirmed = title.waitForExistence(timeout: 55)
+                XCTAssertTrue(confirmed, "Expected AskExportTarget title")
+                return confirmed
             }
             if storage.exists && storage.isHittable {
                 tap(storage)
-                XCTAssertTrue(target.waitForExistence(timeout: 60), "Expected AskExportTarget in StorageFixture")
+                guard target.waitForExistence(timeout: 60) else {
+                    XCTFail("Expected AskExportTarget in StorageFixture")
+                    return false
+                }
                 tap(target)
-                XCTAssertTrue(title.waitForExistence(timeout: 55))
-                return
+                let confirmed = title.waitForExistence(timeout: 55)
+                XCTAssertTrue(confirmed, "Expected AskExportTarget title")
+                return confirmed
             }
             if local.exists && local.isHittable {
                 tap(local)
-                XCTAssertTrue(storage.waitForExistence(timeout: 60), "Expected StorageFixture in On My iPhone")
+                guard storage.waitForExistence(timeout: 60) else {
+                    XCTFail("Expected StorageFixture in On My iPhone")
+                    return false
+                }
                 continue
             }
             guard up.exists, up.isHittable else { break }
@@ -142,17 +152,24 @@ final class FolderUITests: XCTestCase {
             tap(up)
             let changed = XCTNSPredicateExpectation(predicate: NSPredicate(
                 format: "exists == false OR label != %@", previous), object: up)
-            XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 55), .completed, "Expected completed Files navigation")
+            guard XCTWaiter.wait(for: [changed], timeout: 55) == .completed else {
+                XCTFail("Expected completed Files navigation")
+                return false
+            }
             // If we just navigated to On My iPhone, wait specifically for
             // StorageFixture, even when the previous container's cells lag.
             if previous == "On My iPhone" || previous == "На iPhone" {
-                XCTAssertTrue(storage.waitForExistence(timeout: 60), "Expected StorageFixture after opening On My iPhone")
+                guard storage.waitForExistence(timeout: 60) else {
+                    XCTFail("Expected StorageFixture after opening On My iPhone")
+                    return false
+                }
                 continue
             }
         }
         print("Files nav buttons: \(nav.buttons.allElementsBoundByIndex.map { $0.label })")
         print("Files cells: \(files.cells.allElementsBoundByIndex.prefix(20).map { $0.label })")
         XCTFail("Could not reach StorageFixture/AskExportTarget; refusing to save elsewhere.")
+        return false
     }
 
     @MainActor private func waitForStatus(_ message: String, or alternative: String? = nil, in app: XCUIApplication) {
@@ -207,7 +224,7 @@ final class FolderUITests: XCTestCase {
     @MainActor func testAskSaveProducesOnlyOneExternalFile() {
         let app = launchAskMode()
         tap(app.buttons["asset-12"])
-        chooseExternalExportTarget(app)
+        guard chooseExternalExportTarget(app) else { return }
         saveExport(app)
         waitForStatus("Сохранено в «Файлы»", in: app)
         // The workflow checks both sandbox filesystems and the private staging
