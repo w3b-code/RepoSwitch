@@ -330,8 +330,28 @@ class NoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
 private final class FileObserver: NoRedirect, URLSessionDownloadDelegate, @unchecked Sendable {
     private let report: DownloadReport
     private var lastUpdate: TimeInterval = 0
+    private var completion: CheckedContinuation<(URL, URLResponse), Error>?
+    private var saved: Result<URL, Error>?
 
     init(_ report: @escaping DownloadReport) { self.report = report }
+
+    // Completion-handler based downloads can omit didWriteData callbacks.
+    // Use a delegate-only task with its own session for each HTTP hop.
+    func fetch(_ request: URLRequest, configuration: URLSessionConfiguration) async throws -> (URL, URLResponse) {
+        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                completion = continuation
+                let task = session.downloadTask(with: request)
+                // Cancellation can arrive before getAllTasks sees the task.
+                if Task.isCancelled { task.cancel() }
+                else { task.resume() }
+            }
+        } onCancel: {
+            session.getAllTasks { tasks in tasks.forEach { $0.cancel() } }
+        }
+    }
 
     // One observer per request. URLSession uses a serial delegate queue.
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
@@ -346,7 +366,25 @@ private final class FileObserver: NoRedirect, URLSessionDownloadDelegate, @unche
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didFinishDownloadingTo location: URL) {
-        // The async download(for:delegate:) caller owns the temporary file.
+        // The delegate URL expires when this method returns. Retain the file
+        // without loading its contents in memory, even for large archives.
+        saved = Result {
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            do { try FileManager.default.moveItem(at: location, to: file) }
+            catch { throw RepoError.downloadStorage }
+            return file
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let completion else { return }
+        self.completion = nil
+        guard error == nil, let response = task.response, let saved else {
+            if case .success(let file)? = saved { try? FileManager.default.removeItem(at: file) }
+            completion.resume(throwing: error ?? RepoError.downloadInvalid)
+            return
+        }
+        completion.resume(with: saved.map { ($0, response) })
     }
 }
 
@@ -376,9 +414,8 @@ struct GitHub: Sendable {
         fileConfig.urlCredentialStorage = nil
         fileConfig.timeoutIntervalForRequest = 45
         fileConfig.timeoutIntervalForResource = 900
-        let files = URLSession(configuration: fileConfig, delegate: NoRedirect(), delegateQueue: nil)
         return GitHub(transport: { try await session.data(for: $0) },
-                      downloadTransport: { try await files.download(for: $0, delegate: FileObserver($1)) })
+                      downloadTransport: { try await FileObserver($1).fetch($0, configuration: fileConfig) })
     }()
 
     static func name(_ input: String) throws -> String {
