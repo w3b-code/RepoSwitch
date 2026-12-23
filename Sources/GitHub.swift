@@ -221,9 +221,40 @@ private struct GitHubReleaseAsset: Decodable {
 private struct GitHubRelease: Decodable {
     let id: Int64
     let tag_name: String
+    let name: String?
     let draft: Bool
     let prerelease: Bool
-    let assets: [GitHubReleaseAsset]
+    let created_at: Date?
+    let published_at: Date?
+}
+
+private struct LatestReleaseID: Decodable {
+    let id: Int64
+}
+
+struct ReleaseSummary: Identifiable, Sendable {
+    let id: Int64
+    let tag: String
+    let title: String
+    let draft: Bool
+    let prerelease: Bool
+    let latest: Bool
+    let date: Date?
+    let published: Bool
+
+    func link(repo: SavedRepo) -> URL? {
+        guard let name = try? GitHub.name(repo.name), !tag.isEmpty else { return nil }
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/?#%")
+        guard let segment = tag.addingPercentEncoding(withAllowedCharacters: allowed),
+              segment != ".", segment != ".." else { return nil }
+        return URL(string: "https://github.com/\(name)/releases/tag/\(segment)")
+    }
+}
+
+struct ReleaseFeed: Sendable {
+    let releases: [ReleaseSummary]
+    let latestWarning: String?
 }
 
 extension DownloadAsset {
@@ -249,6 +280,7 @@ enum RepoError: LocalizedError {
         case let .releases(code): return "GitHub Releases вернул HTTP \(code)."
         case .downloadHTTP(401), .downloadHTTP(403), .downloadHTTP(404): return "Файл недоступен. Проверьте права токена; для Actions — Actions: Read-only, для Releases — Contents: Read-only."
         case .downloadHTTP(410): return "Срок хранения файла закончился."
+        case .downloadHTTP(415): return "GitHub отклонил формат запроса (HTTP 415). Обновите RepoSwitch и попробуйте снова."
         case let .downloadHTTP(code): return "Скачивание не удалось: HTTP \(code)."
         case .downloadInvalid: return "Скачивание не удалось: GitHub вернул неподходящий адрес или неполный файл."
         case .downloadStorage: return "Не удалось сохранить файл. Проверьте свободное место на iPhone."
@@ -669,24 +701,77 @@ struct GitHub: Sendable {
         return result
     }
 
-    // List the most recent five releases, including accessible prereleases/drafts,
-    // with real uploaded assets, not source-code auto-generated zipball links.
-    func releaseAssets(repo: SavedRepo, token: String) async throws -> [DownloadAsset] {
+    // The list endpoint gives the three most recent releases, including
+    // accessible prereleases and drafts. Latest is a separate GitHub fact:
+    // never assume that the first item is the marked latest full release.
+    func recentReleases(repo: SavedRepo, token: String) async throws -> ReleaseFeed {
         _ = try await read(repo: repo, token: token)
         let name = try Self.name(repo.name)
-        let request = try authorizedRequest(path: "repos/\(name)/releases?per_page=5&page=1", token: token)
+        let request = try authorizedRequest(path: "repos/\(name)/releases?per_page=3&page=1", token: token)
         let (data, response) = try await transport(request)
         try Self.checkListing(response, source: .release)
-        let releases = try JSONDecoder().decode([GitHubRelease].self, from: data)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let rows = try decoder.decode([GitHubRelease].self, from: data)
+        var latestID: Int64?
+        var warning: String?
+        if !rows.isEmpty {
+            do {
+                let latestRequest = try authorizedRequest(path: "repos/\(name)/releases/latest", token: token)
+                let (latestData, latestResponse) = try await transport(latestRequest)
+                guard let http = latestResponse as? HTTPURLResponse else { throw RepoError.unclear }
+                if http.statusCode == 404 {
+                    // GitHub returns 404 if there is no latest full release.
+                    latestID = nil
+                } else {
+                    try Self.checkListing(latestResponse, source: .release)
+                    latestID = try decoder.decode(LatestReleaseID.self, from: latestData).id
+                }
+            } catch {
+                try Task.checkCancellation()
+                if let error = error as? RepoError {
+                    switch error {
+                    case .rejected(401), .releases(403): throw error
+                    default: break
+                    }
+                }
+                if let problem = error as? RepoError {
+                    warning = "Latest: " + (problem.errorDescription ?? "Не удалось проверить отметку.")
+                } else { warning = "Не удалось проверить отметку Latest." }
+            }
+        }
+        var seen = Set<Int64>()
+        let releases = rows.filter { $0.id > 0 && seen.insert($0.id).inserted }.prefix(3).map {
+            ReleaseSummary(id: $0.id, tag: $0.tag_name,
+                           title: $0.name.flatMap { $0.isEmpty ? nil : $0 } ?? $0.tag_name,
+                           draft: $0.draft, prerelease: $0.prerelease,
+                           latest: latestID == $0.id && !$0.draft && !$0.prerelease,
+                           date: $0.published_at ?? $0.created_at, published: $0.published_at != nil)
+        }
+        return ReleaseFeed(releases: Array(releases), latestWarning: warning)
+    }
+
+    /// The release asset endpoint returns the real uploaded files separately
+    /// and supports pagination. Avoid auto-generated zipball/tarball URLs.
+    func releaseAssets(repo: SavedRepo, releaseID: Int64, token: String) async throws -> [DownloadAsset] {
+        _ = try await read(repo: repo, token: token)
+        guard releaseID > 0 else { throw RepoError.unclear }
+        let name = try Self.name(repo.name)
         var result: [DownloadAsset] = []
         var seen = Set<Int64>()
-        for release in releases.prefix(5) {
-            let label = release.tag_name + (release.draft ? " · черновик" : release.prerelease ? " · prerelease" : "")
-            for item in release.assets where item.state == "uploaded" && item.id > 0 && item.size >= 0 {
+        for page in 1...100 {
+            try Task.checkCancellation()
+            let request = try authorizedRequest(path: "repos/\(name)/releases/\(releaseID)/assets?per_page=100&page=\(page)", token: token)
+            let (data, response) = try await transport(request)
+            try Self.checkListing(response, source: .release)
+            let items = try JSONDecoder().decode([GitHubReleaseAsset].self, from: data)
+            for item in items where item.state == "uploaded" && item.id > 0 && item.size >= 0 {
                 guard seen.insert(item.id).inserted, Self.safeFilename(item.name) else { continue }
                 result.append(DownloadAsset(source: .release, assetID: item.id, name: item.name, bytes: item.size,
-                                            label: label, contentType: item.content_type))
+                                            label: nil, contentType: item.content_type))
             }
+            if items.count < 100 { break }
+            if page == 100 { throw RepoError.unclear }
         }
         return result
     }
@@ -729,7 +814,11 @@ struct GitHub: Sendable {
             ? "repos/\(name)/actions/artifacts/\(asset.assetID)/zip"
             : "repos/\(name)/releases/assets/\(asset.assetID)"
         var request = try authorizedRequest(path: path, token: token)
-        request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
+        // Actions' /zip endpoint negotiates the JSON media type and sends a
+        // 302 signed archive URL. Release asset /assets/{id} negotiates the
+        // binary stream. Using octet-stream for Actions can return HTTP 415.
+        request.setValue(asset.source == .artifact ? "application/vnd.github+json" : "application/octet-stream",
+                         forHTTPHeaderField: "Accept")
         for _ in 0..<4 {
             try Task.checkCancellation()
             let (file, response) = try await downloadTransport(request)

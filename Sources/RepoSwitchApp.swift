@@ -9,10 +9,26 @@ struct RepoSwitchApp: App {
     }
 }
 
+struct ReleaseKey: Hashable {
+    let repositoryID: Int64
+    let releaseID: Int64
+}
+
+enum RepositoryPanel: String, CaseIterable, Hashable {
+    case actions = "Actions"
+    case releases = "Releases"
+}
+
+enum DownloadTarget: Equatable {
+    case run(Int64)
+    case asset(String)
+}
+
 struct DownloadChoice: Identifiable {
     let id = UUID()
     let repo: SavedRepo
     let tokenVersion: UUID
+    let runID: Int64
     let assets: [DownloadAsset]
 }
 
@@ -35,9 +51,18 @@ final class Repos: ObservableObject {
     @Published private(set) var runLoading: Set<Int64> = []
     @Published private(set) var runErrors: [Int64: String] = [:]
     @Published private(set) var runRefreshed: [Int64: Date] = [:]
+    @Published private(set) var releases: [Int64: ReleaseFeed] = [:]
+    @Published private(set) var releaseLoading: Set<Int64> = []
+    @Published private(set) var releaseErrors: [Int64: String] = [:]
+    @Published private(set) var releaseRefreshed: [Int64: Date] = [:]
+    @Published private(set) var releaseFiles: [ReleaseKey: [DownloadAsset]] = [:]
+    @Published private(set) var releaseFileLoading: Set<ReleaseKey> = []
+    @Published private(set) var releaseFileErrors: [ReleaseKey: String] = [:]
     @Published var downloadChoice: DownloadChoice?
     @Published private(set) var downloadingRepo: Int64?
     @Published private(set) var downloadMessages: [Int64: String] = [:]
+    @Published private(set) var downloadTargets: [Int64: DownloadTarget] = [:]
+    @Published private(set) var downloadFailed: Set<Int64> = []
     @Published private(set) var downloadedFiles: [Int64: URL] = [:]
     @Published private(set) var downloadDestination: DownloadDestination
     @Published private(set) var downloadFolderProblem: String?
@@ -134,8 +159,17 @@ final class Repos: ObservableObject {
         runLoading = []
         runErrors = [:]
         runRefreshed = [:]
+        releases = [:]
+        releaseLoading = []
+        releaseErrors = [:]
+        releaseRefreshed = [:]
+        releaseFiles = [:]
+        releaseFileLoading = []
+        releaseFileErrors = [:]
         downloadChoice = nil
         downloadMessages = [:]
+        downloadTargets = [:]
+        downloadFailed = []
         downloadedFiles = [:]
         // Keep a pending transfer marked busy until its own task exits. This
         // prevents swapping the folder mid-save after a token change.
@@ -173,6 +207,10 @@ final class Repos: ObservableObject {
         runs[repo.id] = nil
         runErrors[repo.id] = nil
         runRefreshed[repo.id] = nil
+        clearReleaseData(repo.id)
+        releaseErrors[repo.id] = nil
+        downloadTargets[repo.id] = nil
+        downloadFailed.remove(repo.id)
         if downloadChoice?.repo.id == repo.id { downloadChoice = nil }
         downloadMessages[repo.id] = nil
         downloadedFiles[repo.id] = nil
@@ -241,6 +279,67 @@ final class Repos: ObservableObject {
         }
     }
 
+    private func clearReleaseData(_ repositoryID: Int64) {
+        releases[repositoryID] = nil
+        releaseRefreshed[repositoryID] = nil
+        releaseFiles = releaseFiles.filter { $0.key.repositoryID != repositoryID }
+        releaseFileErrors = releaseFileErrors.filter { $0.key.repositoryID != repositoryID }
+    }
+
+    func refreshReleases(_ repo: SavedRepo, force: Bool = false) async {
+        guard hasToken, entries.contains(repo), !releaseLoading.contains(repo.id) else { return }
+        if !force, let last = releaseRefreshed[repo.id], Date().timeIntervalSince(last) < 30 { return }
+        let version = tokenVersion
+        releaseLoading.insert(repo.id)
+        releaseErrors[repo.id] = nil
+        defer { if tokenVersion == version { releaseLoading.remove(repo.id) } }
+        do {
+            let result = try await api.recentReleases(repo: repo, token: token())
+            guard version == tokenVersion, entries.contains(repo), !Task.isCancelled else { return }
+            releases[repo.id] = result
+            releaseRefreshed[repo.id] = Date()
+            let active = Set(result.releases.map(\.id))
+            releaseFiles = releaseFiles.filter { $0.key.repositoryID != repo.id || active.contains($0.key.releaseID) }
+            releaseFileErrors = releaseFileErrors.filter { $0.key.repositoryID != repo.id || active.contains($0.key.releaseID) }
+        } catch {
+            guard version == tokenVersion, entries.contains(repo), !Task.isCancelled else { return }
+            if let error = error as? RepoError {
+                switch error {
+                case .releases(403), .releases(404), .rejected(401), .rejected(403), .rejected(404), .changed:
+                    clearReleaseData(repo.id)
+                default: break
+                }
+            }
+            releaseErrors[repo.id] = Self.downloadError(error)
+        }
+    }
+
+    func refreshReleaseFiles(_ repo: SavedRepo, release: ReleaseSummary, force: Bool = false) async {
+        let key = ReleaseKey(repositoryID: repo.id, releaseID: release.id)
+        guard hasToken, entries.contains(repo), releases[repo.id]?.releases.contains(where: { $0.id == release.id }) == true,
+              !releaseFileLoading.contains(key), force || releaseFiles[key] == nil else { return }
+        let version = tokenVersion
+        releaseFileLoading.insert(key)
+        releaseFileErrors[key] = nil
+        defer { if tokenVersion == version { releaseFileLoading.remove(key) } }
+        do {
+            let assets = try await api.releaseAssets(repo: repo, releaseID: release.id, token: token())
+            guard version == tokenVersion, entries.contains(repo), !Task.isCancelled,
+                  releases[repo.id]?.releases.contains(where: { $0.id == release.id }) == true else { return }
+            releaseFiles[key] = assets
+        } catch {
+            guard version == tokenVersion, entries.contains(repo), !Task.isCancelled else { return }
+            if let error = error as? RepoError {
+                switch error {
+                case .releases(403), .releases(404), .rejected(401), .rejected(403), .rejected(404), .changed:
+                    releaseFiles[key] = nil
+                default: break
+                }
+            }
+            releaseFileErrors[key] = Self.downloadError(error)
+        }
+    }
+
     func selectDownloadFolder(_ url: URL) {
         guard downloadingRepo == nil, downloadChoice == nil else { return }
         do {
@@ -261,6 +360,7 @@ final class Repos: ObservableObject {
     private func recordDownloadError(_ error: Error, repo: SavedRepo) {
         let message = Self.downloadError(error)
         downloadMessages[repo.id] = message
+        downloadFailed.insert(repo.id)
         if let problem = error as? RepoError, case .downloadFolderAccess = problem {
             downloadFolderProblem = message
         }
@@ -269,25 +369,26 @@ final class Repos: ObservableObject {
     // File listing is on demand independently of history and visibility.
     // A single downloadable file goes straight to Files; multiple files open
     // a selection sheet with the actual metadata.
-    func prepareDownloads(repo: SavedRepo, runID: Int64? = nil) async {
+    func prepareDownloads(repo: SavedRepo, runID: Int64) async {
         guard hasToken, entries.contains(repo), downloadingRepo == nil, downloadChoice == nil else { return }
         let version = tokenVersion
         downloadingRepo = repo.id
-        downloadMessages[repo.id] = nil
+        downloadFailed.remove(repo.id)
+        downloadTargets[repo.id] = .run(runID)
+        downloadMessages[repo.id] = "Получаем список файлов сборки…"
         downloadedFiles[repo.id] = nil
         defer { downloadingRepo = nil }
         do {
             let key = try token()
-            let assets: [DownloadAsset]
-            if let runID { assets = try await api.artifacts(repo: repo, runID: runID, token: key) }
-            else { assets = try await api.releaseAssets(repo: repo, token: key) }
+            let assets = try await api.artifacts(repo: repo, runID: runID, token: key)
             guard tokenVersion == version, entries.contains(repo), !Task.isCancelled else { return }
             if assets.count == 1 {
                 try await fetchFile(repo: repo, asset: assets[0], token: key, version: version)
             } else if assets.isEmpty {
-                downloadMessages[repo.id] = runID != nil ? "У сборки нет доступных файлов." : "В последних 5 Releases нет загруженных файлов."
+                downloadMessages[repo.id] = "У сборки нет доступных файлов."
             } else {
-                downloadChoice = DownloadChoice(repo: repo, tokenVersion: version, assets: assets)
+                downloadMessages[repo.id] = nil
+                downloadChoice = DownloadChoice(repo: repo, tokenVersion: version, runID: runID, assets: assets)
             }
         } catch {
             guard tokenVersion == version, entries.contains(repo), !Task.isCancelled else { return }
@@ -302,7 +403,28 @@ final class Repos: ObservableObject {
         let version = tokenVersion
         downloadChoice = nil
         downloadingRepo = repo.id
-        downloadMessages[repo.id] = nil
+        downloadFailed.remove(repo.id)
+        downloadTargets[repo.id] = .run(choice.runID)
+        downloadMessages[repo.id] = "Подготовка скачивания…"
+        downloadedFiles[repo.id] = nil
+        defer { downloadingRepo = nil }
+        do {
+            try await fetchFile(repo: repo, asset: asset, token: token(), version: version)
+        } catch {
+            guard version == tokenVersion, entries.contains(repo), !Task.isCancelled else { return }
+            recordDownloadError(error, repo: repo)
+        }
+    }
+
+    func downloadReleaseAsset(_ asset: DownloadAsset, repo: SavedRepo, release: ReleaseSummary) async {
+        let key = ReleaseKey(repositoryID: repo.id, releaseID: release.id)
+        guard hasToken, entries.contains(repo), downloadingRepo == nil, downloadChoice == nil,
+              releaseFileErrors[key] == nil, releaseFiles[key]?.contains(asset) == true else { return }
+        let version = tokenVersion
+        downloadingRepo = repo.id
+        downloadFailed.remove(repo.id)
+        downloadTargets[repo.id] = .asset(asset.id)
+        downloadMessages[repo.id] = "Подготовка скачивания…"
         downloadedFiles[repo.id] = nil
         defer { downloadingRepo = nil }
         do {
@@ -391,6 +513,8 @@ struct ContentView: View {
     @State private var settings = false
     @State private var search = ""
     @State private var expanded: Set<Int64> = []
+    @State private var panelSelections: [Int64: RepositoryPanel] = [:]
+    @State private var expandedReleases: Set<ReleaseKey> = []
     @State private var draftToken = ""
     @State private var manualDateOn = false
     @State private var draftDate = Date()
@@ -424,7 +548,12 @@ struct ContentView: View {
                         repositoryRow(repo)
                         .listRowBackground(rowBackground(model.states[repo.id]))
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            Button(role: .destructive) { expanded.remove(repo.id); model.remove(repo) } label: { Label("Убрать из списка", systemImage: "trash") }
+                            Button(role: .destructive) {
+                                expanded.remove(repo.id)
+                                panelSelections[repo.id] = nil
+                                expandedReleases = Set(expandedReleases.filter { $0.repositoryID != repo.id })
+                                model.remove(repo)
+                            } label: { Label("Убрать из списка", systemImage: "trash") }
                                 .disabled(model.busy)
                         }
                     }
@@ -453,7 +582,7 @@ struct ContentView: View {
             .refreshable { await refreshAll() }
             .task { await refreshAll() }
             .sheet(isPresented: $adding) { addSheet }
-            .onChange(of: model.hasToken) { if !$0 { expanded = [] } }
+            .onChange(of: model.hasToken) { if !$0 { expanded = []; expandedReleases = [] } }
             .sheet(isPresented: $settings, onDismiss: { draftToken = "" }) { settingsSheet }
             .sheet(item: $model.downloadChoice) { choice in downloadSheet(choice) }
             .confirmationDialog("Снять замок?", isPresented: $unlockConfirmation, titleVisibility: .visible, presenting: unlockingRepo) { repo in
@@ -468,7 +597,11 @@ struct ContentView: View {
     private func refreshAll() async {
         async let expiration: Void = model.refreshExpiration()
         await model.refresh()
-        for repo in model.entries where expanded.contains(repo.id) { await model.refreshRuns(repo, force: true) }
+        for repo in model.entries where expanded.contains(repo.id) {
+            if panelSelections[repo.id] == .releases {
+                await refreshReleasesPanel(repo)
+            } else { await model.refreshRuns(repo, force: true) }
+        }
         await expiration
     }
 
@@ -509,7 +642,7 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 10) {
             repositoryHeader(repo)
             if expanded.contains(repo.id), model.hasToken {
-                actionsPanel(repo)
+                detailPanel(repo)
             }
         }
         .padding(.vertical, 8)
@@ -532,7 +665,7 @@ struct ContentView: View {
             }
             .buttonStyle(.plain)
             .disabled(!model.hasToken)
-            .accessibilityLabel((expanded.contains(repo.id) ? "Скрыть сборки " : "Показать последние три сборки ") + repo.name)
+            .accessibilityLabel((expanded.contains(repo.id) ? "Скрыть Actions и Releases " : "Показать Actions и Releases ") + repo.name)
             VStack(alignment: .leading, spacing: 5) {
                 Text(repo.name)
                     .font(.headline)
@@ -589,22 +722,49 @@ struct ContentView: View {
         }
     }
 
+    private func detailPanel(_ repo: SavedRepo) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Picker("Раздел", selection: Binding(
+                get: { panelSelections[repo.id] ?? .actions },
+                set: { panelSelections[repo.id] = $0 }
+            )) {
+                ForEach(RepositoryPanel.allCases, id: \.self) { panel in
+                    Text(panel.rawValue).tag(panel)
+                }
+            }
+            .pickerStyle(.segmented)
+            .padding(12)
+            Divider()
+            if panelSelections[repo.id] == .releases { releasesPanel(repo) }
+            else { actionsPanel(repo) }
+
+            if model.downloadFolderProblem != nil {
+                Button("Выбрать папку загрузок заново") { openSettings() }
+                    .buttonStyle(.plain)
+                    .font(.footnote.weight(.medium)).foregroundStyle(Color.accentColor)
+                    .padding(12)
+            }
+        }
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 11))
+        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(Color(uiColor: .separator).opacity(0.35), lineWidth: 0.5))
+    }
+
     private func actionsPanel(_ repo: SavedRepo) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("Actions · Последние 3").font(.subheadline.weight(.semibold))
+                Text("Последние 3 сборки").font(.subheadline.weight(.semibold))
                 Spacer()
                 if model.runLoading.contains(repo.id) { ProgressView().controlSize(.small) }
                 Button {
                     Task { await model.refreshRuns(repo, force: true) }
-                } label: { Image(systemName: "arrow.clockwise").frame(width: 36, height: 36) }
+                } label: { Image(systemName: "arrow.clockwise").frame(width: 44, height: 44) }
                 .buttonStyle(.plain)
                 .disabled(model.runLoading.contains(repo.id))
                 .accessibilityLabel("Обновить сборки")
             }
             .padding(.horizontal, 12)
             if let error = model.runErrors[repo.id] {
-                Text(error).font(.footnote).foregroundStyle(.secondary).padding(12)
+                Text(error).font(.footnote).foregroundStyle(.red).padding(12)
             }
             if let runs = model.runs[repo.id] {
                 if runs.isEmpty {
@@ -616,41 +776,215 @@ struct ContentView: View {
                     ForEach(runs) { run in
                         Divider()
                         ActionRunRow(run: run, repository: repo,
-                                     canDownload: model.downloadingRepo == nil && model.downloadChoice == nil) {
+                                     canDownload: model.downloadingRepo == nil && model.downloadChoice == nil && model.runErrors[repo.id] == nil,
+                                     downloading: model.downloadingRepo == repo.id && model.downloadTargets[repo.id] == .run(run.id)) {
                             Task { await model.prepareDownloads(repo: repo, runID: run.id) }
                         }
+                        downloadFeedback(repo, target: .run(run.id))
                     }
                 }
             } else if model.runErrors[repo.id] == nil {
                 Text("Загрузка сборок…").font(.footnote).foregroundStyle(.secondary).padding(12)
             }
-            Divider()
-            HStack(spacing: 8) {
+        }
+        .task {
+            while !Task.isCancelled {
+                await model.refreshRuns(repo)
+                do { try await Task.sleep(nanoseconds: 20_000_000_000) } catch { break }
+            }
+        }
+    }
+
+    private func releasesPanel(_ repo: SavedRepo) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Последние 3 релиза").font(.subheadline.weight(.semibold))
+                Spacer()
+                if model.releaseLoading.contains(repo.id) { ProgressView().controlSize(.small) }
                 Button {
-                    Task { await model.prepareDownloads(repo: repo) }
-                } label: {
-                    Label("Скачать из Releases", systemImage: "square.and.arrow.down")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(minHeight: 44)
-                }
+                    Task { await refreshReleasesPanel(repo) }
+                } label: { Image(systemName: "arrow.clockwise").frame(width: 44, height: 44) }
                 .buttonStyle(.plain)
-                .foregroundStyle(Color.accentColor)
-                .disabled(model.downloadingRepo != nil || model.downloadChoice != nil)
-                Spacer(minLength: 0)
-                if model.downloadingRepo == repo.id {
-                    ProgressView().controlSize(.small).accessibilityLabel("Загрузка файла")
-                }
+                .disabled(model.releaseLoading.contains(repo.id))
+                .accessibilityLabel("Обновить релизы")
             }
             .padding(.horizontal, 12)
-            if let message = model.downloadMessages[repo.id] {
-                Text(message).font(.footnote).foregroundStyle(.secondary)
-                    .padding(.horizontal, 12).padding(.bottom, 8).textSelection(.enabled)
+            if let error = model.releaseErrors[repo.id] {
+                Text(error).font(.footnote).foregroundStyle(.red).padding(12)
             }
-            if model.downloadFolderProblem != nil {
-                Button("Выбрать папку загрузок заново") { openSettings() }
-                    .buttonStyle(.plain)
-                    .font(.footnote.weight(.medium)).foregroundStyle(Color.accentColor)
-                    .padding(.horizontal, 12).padding(.bottom, 8)
+            if let feed = model.releases[repo.id] {
+                if let warning = feed.latestWarning {
+                    Text(warning).font(.caption).foregroundStyle(.orange).padding(.horizontal, 12).padding(.bottom, 8)
+                }
+                if feed.releases.isEmpty {
+                    Text("Релизов пока нет").font(.footnote).foregroundStyle(.secondary).padding(12)
+                } else {
+                    if model.releaseErrors[repo.id] != nil {
+                        Text("Последние доступные данные").font(.caption).foregroundStyle(.secondary).padding(.horizontal, 12)
+                    }
+                    ForEach(feed.releases) { release in
+                        Divider()
+                        releaseRow(repo, release: release)
+                    }
+                }
+            } else if model.releaseErrors[repo.id] == nil {
+                Text("Загрузка релизов…").font(.footnote).foregroundStyle(.secondary).padding(12)
+            }
+        }
+        .task {
+            while !Task.isCancelled {
+                await model.refreshReleases(repo)
+                do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { break }
+            }
+        }
+    }
+
+    private func refreshReleasesPanel(_ repo: SavedRepo) async {
+        await model.refreshReleases(repo, force: true)
+        if let releases = model.releases[repo.id]?.releases {
+            for release in releases where expandedReleases.contains(ReleaseKey(repositoryID: repo.id, releaseID: release.id)) {
+                await model.refreshReleaseFiles(repo, release: release, force: true)
+            }
+        }
+    }
+
+    private func releaseRow(_ repo: SavedRepo, release: ReleaseSummary) -> some View {
+        let key = ReleaseKey(repositoryID: repo.id, releaseID: release.id)
+        let isExpanded = expandedReleases.contains(key)
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: 8) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        if isExpanded { expandedReleases.remove(key) }
+                        else { expandedReleases.insert(key) }
+                    }
+                } label: {
+                    HStack(alignment: .top, spacing: 9) {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 20, height: 28)
+                        Image(systemName: "tag").font(.subheadline).foregroundStyle(.secondary)
+                            .frame(width: 20, height: 28)
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(release.title).font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary).lineLimit(2)
+                            if release.tag != release.title {
+                                Text(release.tag).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                            HStack(spacing: 5) {
+                                if release.latest { releaseBadge("Latest", color: .green) }
+                                if release.prerelease { releaseBadge("Pre-release", color: .orange) }
+                                if release.draft { releaseBadge("Draft", color: .secondary) }
+                            }
+                            if let date = release.date {
+                                Label((release.published ? "Опубликован: " : "Создан: ") + date.formatted(date: .abbreviated, time: .shortened), systemImage: "calendar")
+                                    .font(.caption2).foregroundStyle(.secondary)
+                            } else {
+                                Text("Дата не указана").font(.caption2).foregroundStyle(.secondary)
+                            }
+                            Text(isExpanded ? "Скрыть файлы" : "Показать файлы")
+                                .font(.caption).foregroundStyle(Color.accentColor)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                if let link = release.link(repo: repo) {
+                    Link(destination: link) {
+                        Image(systemName: "arrow.up.right").font(.caption).frame(width: 36, height: 36)
+                    }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                    .accessibilityLabel("Открыть \(release.tag) на GitHub")
+                }
+            }
+            .padding(12)
+            if isExpanded {
+                Divider()
+                releaseFileList(repo, release: release, key: key)
+                    .task { await model.refreshReleaseFiles(repo, release: release) }
+            }
+        }
+    }
+
+    private func releaseBadge(_ label: String, color: Color) -> some View {
+        Text(label).font(.caption2.weight(.semibold)).foregroundStyle(color)
+            .padding(.horizontal, 7).padding(.vertical, 3)
+            .overlay(Capsule().strokeBorder(color.opacity(0.75), lineWidth: 1))
+    }
+
+    private func releaseFileList(_ repo: SavedRepo, release: ReleaseSummary, key: ReleaseKey) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Файлы").font(.caption.weight(.semibold))
+                if let count = model.releaseFiles[key]?.count { Text("\(count)").font(.caption2.monospacedDigit()).foregroundStyle(.secondary) }
+                Spacer()
+                if model.releaseFileLoading.contains(key) { ProgressView().controlSize(.small) }
+                Button {
+                    Task { await model.refreshReleaseFiles(repo, release: release, force: true) }
+                } label: { Image(systemName: "arrow.clockwise").frame(width: 44, height: 44) }
+                .buttonStyle(.plain)
+                .disabled(model.releaseFileLoading.contains(key))
+                .accessibilityLabel("Обновить файлы релиза")
+            }
+            .padding(.leading, 14).padding(.trailing, 8)
+            if let error = model.releaseFileErrors[key] {
+                Text(error).font(.footnote).foregroundStyle(.red).padding(.horizontal, 14).padding(.bottom, 10)
+            }
+            if let files = model.releaseFiles[key] {
+                if files.isEmpty {
+                    Text("Загруженных файлов нет").font(.footnote).foregroundStyle(.secondary).padding(14)
+                } else {
+                    ForEach(files) { asset in
+                        Divider().padding(.leading, 14)
+                        HStack(spacing: 9) {
+                            Image(systemName: "doc.zipper").foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(asset.name).font(.subheadline).foregroundStyle(.primary)
+                                    .lineLimit(3)
+                                Text(asset.displaySize).font(.caption2).foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 0)
+                            Button {
+                                Task { await model.downloadReleaseAsset(asset, repo: repo, release: release) }
+                            } label: {
+                                Group {
+                                    if model.downloadingRepo == repo.id && model.downloadTargets[repo.id] == .asset(asset.id) {
+                                        ProgressView().controlSize(.small)
+                                    } else {
+                                        Image(systemName: "square.and.arrow.down").font(.title3.weight(.medium))
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                }
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(model.downloadingRepo != nil || model.downloadChoice != nil ||
+                                      model.releaseFileErrors[key] != nil || model.releaseErrors[repo.id] != nil)
+                            .accessibilityLabel("Скачать \(asset.name)")
+                        }
+                        .padding(.leading, 14).padding(.trailing, 8)
+                        downloadFeedback(repo, target: .asset(asset.id))
+                    }
+                }
+            } else if model.releaseFileErrors[key] == nil {
+                Text("Загрузка файлов…").font(.footnote).foregroundStyle(.secondary).padding(14)
+            }
+        }
+        .background(Color(uiColor: .tertiarySystemGroupedBackground))
+    }
+
+    @ViewBuilder
+    private func downloadFeedback(_ repo: SavedRepo, target: DownloadTarget) -> some View {
+        if model.downloadTargets[repo.id] == target {
+            if let message = model.downloadMessages[repo.id] {
+                Text(message).font(.footnote)
+                    .foregroundStyle(model.downloadFailed.contains(repo.id) ? Color.red : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 14).padding(.bottom, 8).textSelection(.enabled)
             }
             if let file = model.downloadedFiles[repo.id] {
                 ShareLink(item: file) {
@@ -658,15 +992,7 @@ struct ContentView: View {
                         .font(.footnote.weight(.medium))
                         .padding(.vertical, 8)
                 }
-                .buttonStyle(.plain).padding(.horizontal, 12)
-            }
-        }
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 11))
-        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(Color(uiColor: .separator).opacity(0.35), lineWidth: 0.5))
-        .task {
-            while !Task.isCancelled {
-                await model.refreshRuns(repo)
-                do { try await Task.sleep(nanoseconds: 20_000_000_000) } catch { break }
+                .buttonStyle(.plain).padding(.horizontal, 14)
             }
         }
     }
@@ -891,6 +1217,7 @@ private struct ActionRunRow: View {
     let run: GitHubRun
     let repository: SavedRepo
     let canDownload: Bool
+    let downloading: Bool
     let download: () -> Void
 
     var body: some View {
@@ -902,11 +1229,16 @@ private struct ActionRunRow: View {
                 } else { content }
             }
             Button(action: download) {
-                Image(systemName: "square.and.arrow.down")
-                    .font(.title3.weight(.medium))
-                    .foregroundStyle(Color.accentColor)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
+                Group {
+                    if downloading { ProgressView().controlSize(.small) }
+                    else {
+                        Image(systemName: "square.and.arrow.down")
+                            .font(.title3.weight(.medium))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(!canDownload)
