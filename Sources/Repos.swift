@@ -524,6 +524,15 @@ final class Repos: ObservableObject {
         }
     }
 
+    /// Explicit cancellation before any file bytes are fetched. Invalidate
+    /// the request even if UIKit never delivered its dismissal callback.
+    func cancelFolderRequest() {
+        guard case .choosingFolder? = download?.phase else { return }
+        folderBeingPresented = nil
+        download?.phase = .empty
+        download?.message = "Скачивание отменено. Файл не загружался."
+    }
+
     func dismissDownload() {
         // Once the file provider is committing the write it cannot be cancelled.
         guard !savingFile else { return }

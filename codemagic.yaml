@@ -118,7 +118,10 @@ workflows:
             fi
             for result in "$work"/test-build/Logs/Test/*.xcresult; do
               [ -d "$result" ] || continue
-              xcrun xcresulttool export attachments --path "$result" --output-path "$work/fixture-diagnostics" --only-failures || true
+              # This path executes only if the synthetic UI suite failed.
+              # --only-failures omitted explicit keepAlways screenshots on
+              # #27, leaving no evidence of the visible dismissal control.
+              xcrun xcresulttool export attachments --path "$result" --output-path "$work/fixture-diagnostics" || true
             done
             # Retain diagnostic fixtures only on failure, never a partial IPA.
             (cd "$work/fixture-diagnostics" && zip -qry "$diagnostic" .) || true

@@ -410,6 +410,24 @@ struct Tests {
             precondition(!FileManager.default.fileExists(atPath: final.path))
         }
 
+        // The app-level recovery is also valid before presentation and
+        // after a provider returns without calling its delegate. A later
+        // successful callback must not restart a cancelled transfer.
+        for claimed in [false, true] {
+            model.downloadReleaseAsset(file, repo: repo, release: release)
+            await model.waitForDownload()
+            guard let id = model.pendingFolderID else { throw TestFailure.expectedFailure }
+            if claimed { precondition(model.takeFolderRequest(id: id)) }
+            model.cancelFolderRequest()
+            precondition(!model.downloadBusy && model.pendingFolderID == nil)
+            precondition(!model.takeFolderRequest(id: id))
+            model.receivedDownloadFolder(id: id, result: .success(userFolder))
+            await model.waitForDownload()
+            let afterRecovery = (await tape.requests()).count
+            precondition(afterRecovery == before && model.download?.message == "Скачивание отменено. Файл не загружался.")
+            precondition(!FileManager.default.fileExists(atPath: final.path))
+        }
+
         // If the user-selected directory is inaccessible, fail before any
         // bytes are downloaded; never fall back to app Documents.
         allowFolderAccess = false
