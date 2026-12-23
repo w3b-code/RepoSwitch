@@ -99,6 +99,74 @@ private actor ReadOnlyTape {
     }
 }
 
+private actor DownloadTape {
+    private let directory: URL
+    private var requested: [URLRequest] = []
+    private var mode = "normal"
+    init(directory: URL) { self.directory = directory }
+    func configure(_ next: String) { mode = next }
+    func requests() -> [URLRequest] { requested }
+
+    func listing(_ request: URLRequest) throws -> (Data, URLResponse) {
+        precondition(request.url?.host == "api.github.com" && request.httpMethod == "GET")
+        precondition(request.value(forHTTPHeaderField: "Authorization")?.hasPrefix("Bearer github_pat_mock_only_") == true)
+        let path = request.url!.path
+        let body: String
+        var status = 200
+        switch path {
+        case "/repos/example/demo":
+            body = #"{"id":7,"full_name":"example/demo","visibility":"private","archived":false}"#
+        case "/repos/example/demo/actions/runs/99/artifacts":
+            if mode == "forbidden" { status = 403; body = "{}" }
+            else {
+                body = #"{"artifacts":[{"id":12,"name":"Build","size_in_bytes":22,"expired":false},{"id":13,"name":"Gone","size_in_bytes":22,"expired":true},{"id":14,"name":"../wrong","size_in_bytes":22,"expired":false},{"id":15,"name":"Second.zip","size_in_bytes":22,"expired":false}]}"#
+            }
+        case "/repos/example/demo/releases":
+            body = #"[{"id":55,"tag_name":"v1.2","draft":false,"prerelease":false,"assets":[{"id":21,"name":"RepoSwitch.ipa","size":5,"state":"uploaded","content_type":"application/octet-stream"},{"id":22,"name":"not-ready.ipa","size":5,"state":"starter"},{"id":23,"name":"../wrong.ipa","size":5,"state":"uploaded"}]}]"#
+        default: throw TestFailure.expectedFailure
+        }
+        return (Data(body.utf8), HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+    }
+
+    func download(_ request: URLRequest) throws -> (URL, URLResponse) {
+        requested.append(request)
+        let url = request.url!
+        let host = url.host!
+        var headers: [String: String] = [:]
+        var status = 200
+        var body = Data()
+        if host == "api.github.com" {
+            precondition(request.value(forHTTPHeaderField: "Authorization")?.hasPrefix("Bearer github_pat_mock_only_") == true)
+            precondition(request.value(forHTTPHeaderField: "Accept") == "application/octet-stream")
+            if mode == "gone" { status = 410 }
+            else if mode == "badRedirect" { status = 302; headers["Location"] = "https://evil.example/steal" }
+            else if url.path.hasSuffix("/zip") {
+                status = 302; headers["Location"] = "https://build.blob.core.windows.net/test.zip?sig=MOCK"
+            } else if mode == "releaseRedirect" {
+                status = 302; headers["Location"] = "https://release-assets.githubusercontent.com/test.ipa?signature=MOCK"
+            } else if mode == "truncated" {
+                body = Data("bad".utf8); headers["Content-Type"] = "application/octet-stream"
+            } else {
+                body = Data("asset".utf8); headers["Content-Type"] = "application/octet-stream"
+            }
+        } else {
+            // The signed storage hop must not receive the PAT or API headers.
+            precondition(request.value(forHTTPHeaderField: "Authorization") == nil)
+            precondition(request.value(forHTTPHeaderField: "X-GitHub-Api-Version") == nil)
+            precondition(request.value(forHTTPHeaderField: "Cookie") == nil)
+            if host == "release-assets.githubusercontent.com" {
+                body = Data("asset".utf8); headers["Content-Type"] = "application/octet-stream"
+            } else if host == "build.blob.core.windows.net" {
+                body = mode == "wrongPayload" ? Data("{\"error\":\"test\"}".utf8) : Data([80,75,5,6] + Array(repeating: UInt8(0), count: 18))
+                headers["Content-Type"] = mode == "wrongPayload" ? "application/json" : "application/zip"
+            } else { throw TestFailure.expectedFailure }
+        }
+        let temporary = directory.appendingPathComponent(UUID().uuidString)
+        try body.write(to: temporary)
+        return (temporary, HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)!)
+    }
+}
+
 @main
 struct Tests {
     static func main() async throws {
@@ -121,8 +189,26 @@ struct Tests {
         for bad in ["https://evil.example/example/demo", "example/../demo", "example/demo?token=x", "https://github.com/example/%64emo"] {
             do { _ = try GitHub.name(bad); throw TestFailure.expectedFailure } catch RepoError.name { }
         }
+        var locks = RepoLocks.restore(nil)
+        precondition(!locks.isLocked(repo.id))
+        locks.lock(repo.id)
+        precondition(locks.isLocked(repo.id) && !locks.isLocked(8))
+        let encodedLocks = try JSONEncoder().encode(locks)
+        var restoredLocks = RepoLocks.restore(encodedLocks)
+        precondition(restoredLocks.isLocked(repo.id))
+        restoredLocks.unlock(repo.id, confirmed: false)
+        precondition(restoredLocks.isLocked(repo.id))
+        restoredLocks.unlock(repo.id, confirmed: true)
+        precondition(!restoredLocks.isLocked(repo.id))
         let tape = Tape()
         let api = GitHub { try await tape.respond($0) }
+        do {
+            _ = try await api.set(repo: repo, expected: "private", target: "public", token: token, locked: locks.isLocked(repo.id))
+            throw TestFailure.expectedFailure
+        } catch RepoError.locked { }
+        let lockRequests = await tape.recorded()
+        precondition(lockRequests.isEmpty)
+        print("PASS: lock default migration, persistence, confirmed unlock, per-repo isolation, API lock guard makes no network requests.")
         let opened = try await api.set(repo: repo, expected: "private", target: "public", token: token)
         precondition(opened.visibility == "public")
         let closed = try await api.set(repo: repo, expected: "public", target: "private", token: token)
@@ -201,6 +287,88 @@ struct Tests {
         }
         let cancelledAllocation = try await neverStarted.recentRuns(repo: repo, token: token)
         precondition(cancelledAllocation[2].start == nil && cancelledAllocation[2].duration(at: now) == "Не запускалась")
+        // Failed jobs with real executed steps but absent runner ID must
+        // display real duration. A canceled allocation instead displays only
+        // queue/attempt elapsed time, clearly labeled as not launched.
+        let failedAPI = GitHub { req in
+            let path = req.url!.path
+            let body: String
+            if path.hasSuffix("/actions/runs") {
+                body = #"{"workflow_runs":[{"id":201,"name":"Allocation failed","status":"completed","conclusion":"failure","created_at":"2026-12-22T20:50:00Z","run_started_at":"2026-12-22T20:51:00Z","updated_at":"2026-12-22T21:06:00Z"},{"id":202,"name":"Compiler failure","status":"completed","conclusion":"failure","created_at":"2026-12-22T20:40:00Z","updated_at":"2026-12-22T20:53:00Z"},{"id":203,"name":"Cancelled","status":"completed","conclusion":"cancelled","created_at":"2026-12-22T20:30:00Z","updated_at":"2026-12-22T20:45:00Z"}]}"#
+            } else if path.contains("/201/jobs") || path.contains("/203/jobs") {
+                body = #"{"jobs":[{"status":"completed","conclusion":"cancelled","started_at":"2026-12-22T20:30:00Z","completed_at":"2026-12-22T20:45:00Z","runner_id":0,"steps":[]}]}"#
+            } else if path.contains("/202/jobs") {
+                body = #"{"jobs":[{"status":"completed","conclusion":"failure","started_at":"2026-12-22T20:50:00Z","completed_at":"2026-12-22T20:52:15Z","steps":[{"status":"completed","conclusion":"failure","started_at":"2026-12-22T20:50:04Z"}]}]}"#
+            } else { return try await reader.respond(req) }
+            return (Data(body.utf8), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        let failureRuns = try await failedAPI.recentRuns(repo: repo, token: token)
+        precondition(failureRuns.map(\.state) == [.failure, .failure, .cancelled])
+        precondition(failureRuns[0].startLabel == "Попытка с")
+        precondition(failureRuns[0].start == ISO8601DateFormatter().date(from: "2026-12-22T20:51:00Z"))
+        precondition(failureRuns[0].duration(at: now) == "Ожидание 15 мин 0 с · не запускалась")
+        precondition(failureRuns[1].startLabel == "Начало")
+        precondition(failureRuns[1].start == ISO8601DateFormatter().date(from: "2026-12-22T20:50:00Z"))
+        precondition(failureRuns[1].duration(at: now) == "2 мин 15 с")
+        precondition(failureRuns[2].duration(at: now) == "Ожидание 15 мин 0 с · не запускалась")
+        let inaccessibleFailureJobs = GitHub { req in
+            if req.url!.path.hasSuffix("/jobs") {
+                return (Data(), HTTPURLResponse(url: req.url!, statusCode: 403, httpVersion: nil, headerFields: nil)!)
+            }
+            return try await failedAPI.transport(req)
+        }
+        let unavailable = try await inaccessibleFailureJobs.recentRuns(repo: repo, token: token)
+        precondition(unavailable[0].start != nil && unavailable[0].duration(at: now) == "Попытка 15 мин 0 с · время сборки неизвестно")
+
+        let temporaryRoot = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: temporaryRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temporaryRoot) }
+        let downloads = DownloadTape(directory: temporaryRoot)
+        let downloader = GitHub(transport: { try await downloads.listing($0) },
+                                downloadTransport: { try await downloads.download($0) })
+        let artifacts = try await downloader.artifacts(repo: repo, runID: 99, token: token)
+        precondition(artifacts.map(\.name) == ["Build.zip", "Second.zip"])
+        let releases = try await downloader.releaseAssets(repo: repo, token: token)
+        precondition(releases.map(\.name) == ["RepoSwitch.ipa"] && releases[0].label == "v1.2")
+        let destination = temporaryRoot.appendingPathComponent("Downloads")
+        let zip = try await downloader.download(repo: repo, asset: artifacts[0], token: token)
+        let first = try GitHub.saveDownload(zip, name: artifacts[0].name, directory: destination)
+        precondition(first.lastPathComponent == "Build.zip" && FileManager.default.fileExists(atPath: first.path))
+        let duplicate = try await downloader.download(repo: repo, asset: artifacts[0], token: token)
+        let second = try GitHub.saveDownload(duplicate, name: artifacts[0].name, directory: destination)
+        precondition(second.lastPathComponent == "Build (2).zip")
+        let direct = try await downloader.download(repo: repo, asset: releases[0], token: token)
+        let directBytes = try Data(contentsOf: direct)
+        precondition(directBytes == Data("asset".utf8))
+        try FileManager.default.removeItem(at: direct)
+        await downloads.configure("releaseRedirect")
+        let redirected = try await downloader.download(repo: repo, asset: releases[0], token: token)
+        let redirectedBytes = try Data(contentsOf: redirected)
+        precondition(redirectedBytes == Data("asset".utf8))
+        try FileManager.default.removeItem(at: redirected)
+        for mode in ["wrongPayload", "badRedirect"] {
+            await downloads.configure(mode)
+            do { _ = try await downloader.download(repo: repo, asset: artifacts[0], token: token); throw TestFailure.expectedFailure }
+            catch RepoError.downloadInvalid { }
+        }
+        await downloads.configure("truncated")
+        do { _ = try await downloader.download(repo: repo, asset: releases[0], token: token); throw TestFailure.expectedFailure }
+        catch RepoError.downloadInvalid { }
+        await downloads.configure("gone")
+        do { _ = try await downloader.download(repo: repo, asset: artifacts[0], token: token); throw TestFailure.expectedFailure }
+        catch RepoError.downloadHTTP(410) { }
+        await downloads.configure("forbidden")
+        do { _ = try await downloader.artifacts(repo: repo, runID: 99, token: token); throw TestFailure.expectedFailure }
+        catch RepoError.actions(403) { }
+        for bad in ["http://release-assets.githubusercontent.com/path", "https://githubusercontent.com.evil.example/path",
+                    "https://user@release-assets.githubusercontent.com/path", "https://release-assets.githubusercontent.com:444/path"] {
+            do { _ = try GitHub.redirectedDownloadRequest(bad); throw TestFailure.expectedFailure }
+            catch RepoError.downloadInvalid { }
+        }
+        precondition(!GitHub.safeFilename("../path") && !GitHub.safeFilename("path\\file") && !GitHub.safeFilename("."))
+        let fileRequests = await downloads.requests()
+        precondition(fileRequests.filter { $0.url?.host != "api.github.com" }.count == 4)
+        print("PASS: failed build timing, never-started allocation timing, unknown execution timing, streamed artifacts and release assets, expiration, safe names, collision-free save, HTTP/redirect/payload validation and token stripping.")
         print("PASS: actual job timestamps exclude queue time, active and completed durations, skipped/cancelled placeholders, latest attempt, caching, absent timing.")
         print("PASS: exact token-filtered repository discovery, pagination, GET-only Actions history, ordering, live duration, status, missing permissions and identity checks.")
         print("PASS: URL validation, open, close, stale state, changed repository identity, no write retry after a timeout.")

@@ -8,6 +8,20 @@ struct SavedRepo: Codable, Identifiable, Equatable, Sendable {
     let name: String
 }
 
+/// Local, opt-in protection independent of the remote visibility or token.
+struct RepoLocks: Codable, Sendable {
+    private(set) var ids: Set<Int64> = []
+    static func restore(_ stored: Data?) -> Self {
+        stored.flatMap { try? JSONDecoder().decode(Self.self, from: $0) } ?? Self()
+    }
+    func isLocked(_ repoID: Int64) -> Bool { ids.contains(repoID) }
+    mutating func lock(_ repoID: Int64) { if repoID > 0 { ids.insert(repoID) } }
+    mutating func unlock(_ repoID: Int64, confirmed: Bool) {
+        guard confirmed else { return }
+        ids.remove(repoID)
+    }
+}
+
 struct GitHubRepo: Decodable, Identifiable, Sendable {
     struct Permissions: Decodable, Sendable { let admin: Bool? }
     let id: Int64
@@ -55,14 +69,17 @@ private struct GitHubJob: Decodable, Sendable {
     let runner_id: Int64?
     let steps: [Step]?
 
-    var actuallyStarted: Bool {
-        guard started_at != nil, conclusion != "skipped" else { return false }
-        // GitHub sometimes fills started_at with created_at while a job is still
-        // queued (including a cancelled allocation). A real runner or executed
-        // steps distinguish those from actual execution.
-        if status == "in_progress" { return true }
-        guard status == "completed" else { return false }
-        return (runner_id ?? 0) > 0 || (steps?.contains { $0.started_at != nil && $0.conclusion != "skipped" && ($0.status == "completed" || $0.status == "in_progress") } ?? false)
+    var executionStart: Date? {
+        guard conclusion != "skipped" else { return nil }
+        // A cancelled allocation's started_at can be just its queue time.
+        // An assigned runner or executed step confirms actual work.
+        let firstStep = steps?.filter {
+            $0.conclusion != "skipped" && ($0.status == "completed" || $0.status == "in_progress")
+        }.compactMap(\.started_at).min()
+        if status == "in_progress" { return started_at ?? firstStep }
+        guard status == "completed" else { return nil }
+        if (runner_id ?? 0) > 0 || firstStep != nil { return started_at ?? firstStep }
+        return nil
     }
 }
 
@@ -109,13 +126,22 @@ struct GitHubRun: Decodable, Identifiable, Sendable {
 
     var queueStart: Date { run_started_at ?? created_at }
 
+    // A completed error can occur before any runner is allocated. The run's
+    // own timestamps measure the attempt/queue in this case, not execution.
+    private var failedAttemptTiming: (Date, Date)? {
+        guard status == "completed", [.failure, .cancelled, .timedOut, .actionRequired].contains(state),
+              jobTiming?.start == nil, let end = updated_at, end >= queueStart else { return nil }
+        return (queueStart, end)
+    }
+
     var start: Date? {
         if state == .queued { return queueStart }
-        return jobTiming?.start
+        return jobTiming?.start ?? failedAttemptTiming?.0
     }
 
     var startLabel: String {
         if state == .queued { return "В очереди с" }
+        if failedAttemptTiming != nil { return "Попытка с" }
         return "Начало"
     }
 
@@ -123,7 +149,10 @@ struct GitHubRun: Decodable, Identifiable, Sendable {
         let start: Date
         let end: Date
         let isWaiting = state == .queued
+        let attempted = failedAttemptTiming
+        var estimatedEnd = false
         if isWaiting { start = queueStart; end = now }
+        else if let attempted { start = attempted.0; end = attempted.1 }
         else {
             guard let timing = jobTiming else { return "—" }
             guard let actualStart = timing.start else {
@@ -131,14 +160,22 @@ struct GitHubRun: Decodable, Identifiable, Sendable {
             }
             start = actualStart
             if status == "completed" {
-                guard let actualEnd = timing.end else { return "—" }
-                end = actualEnd
+                if let actualEnd = timing.end { end = actualEnd }
+                else if [.failure, .cancelled, .timedOut, .actionRequired].contains(state),
+                        let updated = updated_at, updated >= start {
+                    end = updated
+                    estimatedEnd = true
+                } else { return "—" }
             } else { end = now }
         }
         let seconds = max(0, Int(end.timeIntervalSince(start)))
         let h = seconds / 3600, m = (seconds % 3600) / 60, sec = seconds % 60
         let formatted = h > 0 ? "\(h) ч \(m) мин \(sec) с" : m > 0 ? "\(m) мин \(sec) с" : "\(sec) с"
-        return isWaiting ? "Ожидание \(formatted)" : formatted
+        if isWaiting { return "Ожидание \(formatted)" }
+        if attempted != nil {
+            return jobTiming != nil ? "Ожидание \(formatted) · не запускалась" : "Попытка \(formatted) · время сборки неизвестно"
+        }
+        return estimatedEnd ? "≈ \(formatted) · окончание по обновлению" : formatted
     }
     func link(repo: SavedRepo) -> URL? {
         guard id > 0, let name = try? GitHub.name(repo.name) else { return nil }
@@ -148,8 +185,54 @@ struct GitHubRun: Decodable, Identifiable, Sendable {
 
 private struct RunEnvelope: Decodable { let workflow_runs: [GitHubRun] }
 
+enum DownloadSource: String, Sendable, Equatable {
+    case artifact, release
+}
+
+/// Only a server-issued numeric ID is used to construct the API path.
+/// Download names and metadata never supply a request destination.
+struct DownloadAsset: Identifiable, Sendable, Equatable {
+    let source: DownloadSource
+    let assetID: Int64
+    let name: String
+    let bytes: Int64
+    let label: String?
+    let contentType: String?
+    var id: String { "\(source.rawValue):\(assetID)" }
+}
+
+private struct GitHubArtifact: Decodable {
+    let id: Int64
+    let name: String
+    let size_in_bytes: Int64
+    let expired: Bool
+}
+
+private struct ArtifactEnvelope: Decodable { let artifacts: [GitHubArtifact] }
+
+private struct GitHubReleaseAsset: Decodable {
+    let id: Int64
+    let name: String
+    let size: Int64
+    let state: String
+    let content_type: String?
+}
+
+private struct GitHubRelease: Decodable {
+    let id: Int64
+    let tag_name: String
+    let draft: Bool
+    let prerelease: Bool
+    let assets: [GitHubReleaseAsset]
+}
+
+extension DownloadAsset {
+    var displaySize: String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
+}
+
+
 enum RepoError: LocalizedError {
-    case name, token, changed, unsupported, duplicate, rejected(Int), actions(Int), unclear, storage
+    case name, token, changed, unsupported, duplicate, locked, rejected(Int), actions(Int), releases(Int), downloadHTTP(Int), downloadInvalid, downloadStorage, unclear, storage
     var errorDescription: String? {
         switch self {
         case .name: return "Нужно указать имя owner/repo или ссылку github.com/owner/repo."
@@ -157,10 +240,18 @@ enum RepoError: LocalizedError {
         case .changed: return "GitHub вернул другой репозиторий. Удалите старую запись из списка и добавьте нужную заново."
         case .unsupported: return "Этот репозиторий архивирован, отключён или не поддерживает переключение public/private."
         case .duplicate: return "Этот репозиторий уже в списке."
+        case .locked: return "Видимость заблокирована. Сначала подтвердите снятие замка."
         case .rejected(401): return "GitHub не принял токен. Проверьте срок действия или замените его."
         case .rejected(403), .rejected(404): return "Нет доступа. Проверьте список репозиториев и право Administration: Read and write."
         case .actions(403), .actions(404): return "История недоступна. Проверьте право Actions: Read-only в токене и доступ к репозиторию."
         case let .actions(code): return "GitHub Actions вернул HTTP \(code)."
+        case .releases(403), .releases(404): return "Releases недоступны. Проверьте право Contents: Read-only в токене."
+        case let .releases(code): return "GitHub Releases вернул HTTP \(code)."
+        case .downloadHTTP(401), .downloadHTTP(403), .downloadHTTP(404): return "Файл недоступен. Проверьте права токена; для Actions — Actions: Read-only, для Releases — Contents: Read-only."
+        case .downloadHTTP(410): return "Срок хранения файла закончился."
+        case let .downloadHTTP(code): return "Скачивание не удалось: HTTP \(code)."
+        case .downloadInvalid: return "Скачивание не удалось: GitHub вернул неподходящий адрес или неполный файл."
+        case .downloadStorage: return "Не удалось сохранить файл. Проверьте свободное место на iPhone."
         case .rejected(429): return "GitHub временно ограничил запросы. Попробуйте позже."
         case .rejected(422): return "GitHub не разрешил эту видимость. Проверьте правила репозитория или организации."
         case let .rejected(code): return "GitHub вернул HTTP \(code)."
@@ -181,8 +272,15 @@ final class NoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
 
 struct GitHub: Sendable {
     var transport: @Sendable (URLRequest) async throws -> (Data, URLResponse)
+    var downloadTransport: @Sendable (URLRequest) async throws -> (URL, URLResponse)
     init(transport: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse)) {
         self.transport = transport
+        self.downloadTransport = { _ in throw RepoError.downloadInvalid }
+    }
+    init(transport: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse),
+         downloadTransport: @escaping @Sendable (URLRequest) async throws -> (URL, URLResponse)) {
+        self.transport = transport
+        self.downloadTransport = downloadTransport
     }
     static let live: GitHub = {
         let config = URLSessionConfiguration.ephemeral
@@ -192,7 +290,15 @@ struct GitHub: Sendable {
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 30
         let session = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
-        return GitHub { try await session.data(for: $0) }
+        let fileConfig = URLSessionConfiguration.ephemeral
+        fileConfig.urlCache = nil
+        fileConfig.httpCookieStorage = nil
+        fileConfig.urlCredentialStorage = nil
+        fileConfig.timeoutIntervalForRequest = 45
+        fileConfig.timeoutIntervalForResource = 900
+        let files = URLSession(configuration: fileConfig, delegate: NoRedirect(), delegateQueue: nil)
+        return GitHub(transport: { try await session.data(for: $0) },
+                      downloadTransport: { try await files.download(for: $0) })
     }()
 
     static func name(_ input: String) throws -> String {
@@ -377,15 +483,166 @@ struct GitHub: Sendable {
             if batch.count < 100 { break }
             if page == 100 { throw RepoError.unclear }
         }
-        let started = jobs.filter(\.actuallyStarted)
-        let start = started.compactMap(\.started_at).min()
+        let started = jobs.filter { $0.executionStart != nil }
+        let start = started.compactMap(\.executionStart).min()
         let end = run.status == "completed" && started.allSatisfy({ $0.completed_at != nil })
             ? started.compactMap(\.completed_at).max() : nil
         if let start, let end, end < start { throw RepoError.unclear }
         return RunJobTiming(start: start, end: end)
     }
 
-    func set(repo: SavedRepo, expected: String, target: String, token: String) async throws -> GitHubRepo {
+    func artifacts(repo: SavedRepo, runID: Int64, token: String) async throws -> [DownloadAsset] {
+        _ = try await read(repo: repo, token: token)
+        guard runID > 0 else { throw RepoError.unclear }
+        let name = try Self.name(repo.name)
+        var result: [DownloadAsset] = []
+        var seen = Set<Int64>()
+        for page in 1...100 {
+            try Task.checkCancellation()
+            let request = try authorizedRequest(path: "repos/\(name)/actions/runs/\(runID)/artifacts?per_page=100&page=\(page)", token: token)
+            let (data, response) = try await transport(request)
+            try Self.checkListing(response, source: .artifact)
+            let items = try JSONDecoder().decode(ArtifactEnvelope.self, from: data).artifacts
+            for item in items where !item.expired && item.id > 0 && item.size_in_bytes >= 0 {
+                guard seen.insert(item.id).inserted else { continue }
+                let filename = item.name.lowercased().hasSuffix(".zip") ? item.name : item.name + ".zip"
+                guard Self.safeFilename(filename) else { continue }
+                result.append(DownloadAsset(source: .artifact, assetID: item.id, name: filename,
+                                            bytes: item.size_in_bytes, label: nil, contentType: "application/zip"))
+            }
+            if items.count < 100 { break }
+            if page == 100 { throw RepoError.unclear }
+        }
+        return result
+    }
+
+    // List the most recent five releases, including accessible prereleases/drafts,
+    // with real uploaded assets, not source-code auto-generated zipball links.
+    func releaseAssets(repo: SavedRepo, token: String) async throws -> [DownloadAsset] {
+        _ = try await read(repo: repo, token: token)
+        let name = try Self.name(repo.name)
+        let request = try authorizedRequest(path: "repos/\(name)/releases?per_page=5&page=1", token: token)
+        let (data, response) = try await transport(request)
+        try Self.checkListing(response, source: .release)
+        let releases = try JSONDecoder().decode([GitHubRelease].self, from: data)
+        var result: [DownloadAsset] = []
+        var seen = Set<Int64>()
+        for release in releases.prefix(5) {
+            let label = release.tag_name + (release.draft ? " · черновик" : release.prerelease ? " · prerelease" : "")
+            for item in release.assets where item.state == "uploaded" && item.id > 0 && item.size >= 0 {
+                guard seen.insert(item.id).inserted, Self.safeFilename(item.name) else { continue }
+                result.append(DownloadAsset(source: .release, assetID: item.id, name: item.name, bytes: item.size,
+                                            label: label, contentType: item.content_type))
+            }
+        }
+        return result
+    }
+
+    private static func checkListing(_ response: URLResponse, source: DownloadSource) throws {
+        guard let http = response as? HTTPURLResponse else { throw RepoError.unclear }
+        guard !(200...299).contains(http.statusCode) else { return }
+        if http.statusCode == 401 { throw RepoError.rejected(401) }
+        if http.statusCode == 429 || http.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0" ||
+            http.value(forHTTPHeaderField: "Retry-After") != nil { throw RepoError.rejected(429) }
+        throw source == .artifact ? RepoError.actions(http.statusCode) : RepoError.releases(http.statusCode)
+    }
+
+    static func safeFilename(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".." && name.utf8.count <= 220 &&
+        !name.hasPrefix(".") && name.rangeOfCharacter(from: .controlCharacters) == nil &&
+        !name.contains("/") && !name.contains("\\")
+    }
+
+    /// The API sends a signed, expiring storage URL. Never follow it using the
+    /// token-bearing request, and accept only HTTPS GitHub/CDN storage hosts.
+    static func redirectedDownloadRequest(_ raw: String) throws -> URLRequest {
+        guard let components = URLComponents(string: raw), components.scheme?.lowercased() == "https",
+              let host = components.host?.lowercased(), components.user == nil, components.password == nil,
+              components.port == nil || components.port == 443,
+              host.hasSuffix(".githubusercontent.com") || host.hasSuffix(".blob.core.windows.net"),
+              let url = components.url else { throw RepoError.downloadInvalid }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+        request.setValue("RepoSwitch-iOS", forHTTPHeaderField: "User-Agent")
+        return request
+    }
+
+    /// Download to a temporary file using URLSessionDownloadTask. Repos commits
+    /// it to Documents only if the same token/repository is still selected.
+    func download(repo: SavedRepo, asset: DownloadAsset, token: String) async throws -> URL {
+        _ = try await read(repo: repo, token: token)
+        guard asset.assetID > 0, asset.bytes >= 0, Self.safeFilename(asset.name) else { throw RepoError.downloadInvalid }
+        let name = try Self.name(repo.name)
+        let path = asset.source == .artifact
+            ? "repos/\(name)/actions/artifacts/\(asset.assetID)/zip"
+            : "repos/\(name)/releases/assets/\(asset.assetID)"
+        var request = try authorizedRequest(path: path, token: token)
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
+        for _ in 0..<4 {
+            try Task.checkCancellation()
+            let (file, response) = try await downloadTransport(request)
+            var keep = false
+            defer { if !keep { try? FileManager.default.removeItem(at: file) } }
+            guard let http = response as? HTTPURLResponse else { throw RepoError.downloadInvalid }
+            if [301, 302, 303, 307, 308].contains(http.statusCode) {
+                guard let location = http.value(forHTTPHeaderField: "Location") else { throw RepoError.downloadInvalid }
+                request = try Self.redirectedDownloadRequest(location)
+                continue
+            }
+            guard http.statusCode == 200 else { throw RepoError.downloadHTTP(http.statusCode) }
+            try Task.checkCancellation()
+            let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+            guard let size = (attributes[.size] as? NSNumber)?.int64Value else { throw RepoError.downloadInvalid }
+            if asset.source == .artifact {
+                // A ZIP archive is the API's native format; JSON/HTML error
+                // responses must never be saved as a misleading .zip.
+                let handle = try FileHandle(forReadingFrom: file)
+                defer { try? handle.close() }
+                let header = try handle.read(upToCount: 4) ?? Data()
+                guard size >= 22, [Data([80,75,3,4]), Data([80,75,5,6]), Data([80,75,7,8])].contains(header)
+                else { throw RepoError.downloadInvalid }
+                if http.expectedContentLength >= 0 && http.expectedContentLength != size {
+                    throw RepoError.downloadInvalid
+                }
+                // Validate the ZIP end marker too, even for streamed/chunked files.
+                try handle.seek(toOffset: UInt64(max(0, size - 65_557)))
+                let tail = try handle.readToEnd() ?? Data()
+                guard tail.range(of: Data([80,75,5,6])) != nil else { throw RepoError.downloadInvalid }
+            } else {
+                // Binary assets return 200 or redirect, and have an exact size.
+                guard size == asset.bytes else { throw RepoError.downloadInvalid }
+                let mime = http.mimeType?.lowercased()
+                let declared = asset.contentType?.lowercased()
+                if mime == "application/json" || mime == "text/html" {
+                    guard mime == declared else { throw RepoError.downloadInvalid }
+                }
+            }
+            keep = true
+            return file
+        }
+        throw RepoError.downloadInvalid
+    }
+
+    /// No implicit overwrite: preserve earlier downloads of the same name.
+    static func saveDownload(_ temporary: URL, name: String, directory: URL) throws -> URL {
+        guard safeFilename(name) else { throw RepoError.downloadInvalid }
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            let nsName = name as NSString
+            let stem = nsName.deletingPathExtension, ext = nsName.pathExtension
+            for number in 1...10000 {
+                let filename = number == 1 ? name : "\(stem) (\(number))" + (ext.isEmpty ? "" : ".\(ext)")
+                let destination = directory.appendingPathComponent(filename, isDirectory: false)
+                if fm.fileExists(atPath: destination.path) { continue }
+                try fm.moveItem(at: temporary, to: destination)
+                return destination
+            }
+        } catch { throw RepoError.downloadStorage }
+        throw RepoError.downloadStorage
+    }
+
+    func set(repo: SavedRepo, expected: String, target: String, token: String, locked: Bool = false) async throws -> GitHubRepo {
+        guard !locked else { throw RepoError.locked }
         guard ["public", "private"].contains(target), ["public", "private"].contains(expected),
               expected != target else { throw RepoError.unsupported }
         let before = try await read(repo: repo, token: token)
