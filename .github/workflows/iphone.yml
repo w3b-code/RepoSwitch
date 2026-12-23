@@ -22,15 +22,35 @@ jobs:
           swiftc -swift-version 5 -parse-as-library Sources/GitHub.swift Tests/Smoke.swift -o "$RUNNER_TEMP/repo-tests"
           "$RUNNER_TEMP/repo-tests"
   ios:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Check Xcode 26.2 and select an iOS 26.2 iPhone
+        run: |
+          set -euo pipefail
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version | grep -Fx 'Xcode 26.2'
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = '26.2'
+          test "$(xcrun --sdk iphonesimulator --show-sdk-version)" = '26.2'
+          device=$(xcrun simctl list devices available --json | python3 -c '
+          import json, sys
+          runtime = "com.apple.CoreSimulator.SimRuntime.iOS-26-2"
+          devices = json.load(sys.stdin)["devices"].get(runtime, [])
+          iphones = [d for d in devices if d.get("isAvailable") and d["name"].startswith("iPhone")]
+          if not iphones:
+              sys.exit("No available iPhone with iOS 26.2 on this runner image")
+          chosen = next((d for d in iphones if d["name"] == "iPhone 17"), iphones[0])
+          print(chosen["udid"])
+          ')
+          printf 'REPOSWITCH_TEST_DEVICE=%s\n' "$device" >> "$GITHUB_ENV"
       - name: Test GitHub transport and Files integration
         run: |
-          swiftc -swift-version 5 -parse-as-library Sources/GitHub.swift Sources/DownloadFolder.swift Sources/Repos.swift Sources/Vault.swift Tests/Smoke.swift -o "$RUNNER_TEMP/repo-tests"
+          xcrun swiftc -swift-version 5 -parse-as-library Sources/GitHub.swift Sources/DownloadFolder.swift Sources/Repos.swift Sources/Vault.swift Tests/Smoke.swift -o "$RUNNER_TEMP/repo-tests"
           python3 Tests/Progress.py "$RUNNER_TEMP/repo-tests"
       - name: Check generated Xcode project
         run: |
@@ -64,17 +84,7 @@ jobs:
         timeout-minutes: 20
         run: |
           set -euo pipefail
-          if [ -d /Applications/Xcode_26.2.app ]; then
-            export DEVELOPER_DIR=/Applications/Xcode_26.2.app/Contents/Developer
-          fi
-          export SIM_SDK="$(xcrun --sdk iphonesimulator --show-sdk-version | tr . -)"
-          device=$(xcrun simctl list devices available --json | python3 -c '
-          import json, os, sys
-          devices = json.load(sys.stdin)["devices"]
-          runtimes = sorted(reversed(devices), key=lambda r: not r.endswith(".iOS-" + os.environ["SIM_SDK"]))
-          print(next(item["udid"] for runtime in runtimes if ".iOS-" in runtime
-                     for item in devices[runtime] if item["name"].startswith("iPhone")))
-          ')
+          device="$REPOSWITCH_TEST_DEVICE"
           xcrun simctl boot "$device"
           xcrun simctl bootstatus "$device" -b
           args=(-project RepoSwitch.xcodeproj -scheme RepoSwitch
