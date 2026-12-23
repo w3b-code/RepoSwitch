@@ -313,3 +313,38 @@ final class PendingExport: @unchecked Sendable {
     func discard() { try? FileManager.default.removeItem(at: directory) }
     deinit { discard() }
 }
+
+
+/// A missing UIKit delegate is never evidence that a file was successfully
+/// exported. Distinguish an explicit adaptive dismissal from a vanished
+/// picker, retain the save callback during a grace period, and only count
+/// foreground, transition-free observations.
+enum FilesPickerFailure: Error {
+    case dismissedWithoutResult
+}
+
+struct FilesDismissalMonitor {
+    enum Decision: Equatable { case wait, cancel, unconfirmed, presentationFailed }
+    private var wasPresented = false
+    private var missingSamples = 0
+
+    // The presenter samples every 250 ms. Allow ~12 seconds for a legitimate
+    // delayed result after dismissal and ~20 seconds for initial presentation.
+    mutating func observe(attached: Bool, presentationCompleted: Bool,
+                          adaptiveDismissed: Bool, transitioning: Bool,
+                          foreground: Bool) -> Decision {
+        let presentationObserved = attached || presentationCompleted || adaptiveDismissed
+        if !wasPresented && presentationObserved { missingSamples = 0 }
+        wasPresented = wasPresented || presentationObserved
+        guard foreground, !transitioning, !attached else {
+            missingSamples = 0
+            return .wait
+        }
+        missingSamples += 1
+        if !wasPresented {
+            return missingSamples >= 80 ? .presentationFailed : .wait
+        }
+        guard missingSamples >= 48 else { return .wait }
+        return adaptiveDismissed ? .cancel : .unconfirmed
+    }
+}

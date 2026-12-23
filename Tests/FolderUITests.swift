@@ -98,34 +98,73 @@ final class FolderUITests: XCTestCase {
     @MainActor private func chooseExternalExportTarget(_ app: XCUIApplication) {
         let nav = app.navigationBars["FullDocumentManagerViewControllerNavigationBar"]
         let files = app.otherElements["Browse View (Picker)"]
-        XCTAssertTrue(nav.waitForExistence(timeout: 45))
-        XCTAssertTrue(files.waitForExistence(timeout: 45))
+        XCTAssertTrue(nav.waitForExistence(timeout: 90))
+        XCTAssertTrue(files.waitForExistence(timeout: 60))
         let up = nav.buttons["BackButton"]
         func folderNamed(_ prefix: String) -> XCUIElement {
-            files.cells.matching(NSPredicate(format: "label BEGINSWITH[c] %@", prefix)).firstMatch
+            // Match the exact semantic approach verified by the external
+            // folder-opening test: Files' remote cells can be nested other
+            // accessibility types on a different simulator image.
+            files.descendants(matching: .any)
+                 .matching(NSPredicate(format: "label BEGINSWITH[c] %@", prefix)).firstMatch
         }
-        // The exporter starts in this app's ExportFixture. In #20 the Save
-        // button was disabled there. Explicitly browse to another app's
-        // real, writable directory, just as a user would in Files.
-        let storage = folderNamed("StorageFixture")
-        if !storage.exists {
-            tap(up)
-            let parent = XCTNSPredicateExpectation(predicate: NSPredicate(
-                format: "exists == true AND label != %@", "RepoSwitch"), object: up)
-            XCTAssertEqual(XCTWaiter.wait(for: [parent], timeout: 35), .completed, "Expected On My iPhone parent")
-            if !storage.exists { tap(up) }
-        }
-        tap(storage)
-        tap(folderNamed("AskExportTarget"))
         let title = nav.buttons.matching(NSPredicate(format: "label BEGINSWITH[c] %@", "AskExportTarget")).firstMatch
-        XCTAssertTrue(title.waitForExistence(timeout: 35), "Expected chosen external destination in Files")
+        let target = folderNamed("AskExportTarget")
+        let storage = folderNamed("StorageFixture")
+        let local = files.descendants(matching: .any).matching(NSPredicate(
+            format: "label IN %@ OR label BEGINSWITH[c] %@ OR label BEGINSWITH[c] %@",
+            ["On My iPhone", "На iPhone"], "On My iPhone,", "На iPhone,")).firstMatch
+
+        // Files remembers its last visited location. Do not blindly tap
+        // Back twice; an Intel snapshot can lag after the first transition.
+        for _ in 0..<7 {
+            if title.exists { return }
+            if target.exists && target.isHittable {
+                tap(target)
+                XCTAssertTrue(title.waitForExistence(timeout: 55), "Expected AskExportTarget title")
+                return
+            }
+            if storage.exists && storage.isHittable {
+                tap(storage)
+                XCTAssertTrue(target.waitForExistence(timeout: 60), "Expected AskExportTarget in StorageFixture")
+                tap(target)
+                XCTAssertTrue(title.waitForExistence(timeout: 55))
+                return
+            }
+            if local.exists && local.isHittable {
+                tap(local)
+                XCTAssertTrue(storage.waitForExistence(timeout: 60), "Expected StorageFixture in On My iPhone")
+                continue
+            }
+            guard up.exists, up.isHittable else { break }
+            let previous = up.label
+            print("Files export navigation: backing out via \(previous)")
+            tap(up)
+            let changed = XCTNSPredicateExpectation(predicate: NSPredicate(
+                format: "exists == false OR label != %@", previous), object: up)
+            XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 55), .completed, "Expected completed Files navigation")
+            // If we just navigated to On My iPhone, wait specifically for
+            // StorageFixture, even when the previous container's cells lag.
+            if previous == "On My iPhone" || previous == "На iPhone" {
+                XCTAssertTrue(storage.waitForExistence(timeout: 60), "Expected StorageFixture after opening On My iPhone")
+                continue
+            }
+        }
+        print("Files nav buttons: \(nav.buttons.allElementsBoundByIndex.map { $0.label })")
+        print("Files cells: \(files.cells.allElementsBoundByIndex.prefix(20).map { $0.label })")
+        XCTFail("Could not reach StorageFixture/AskExportTarget; refusing to save elsewhere.")
     }
 
-    @MainActor private func waitForStatus(_ message: String, in app: XCUIApplication) {
+    @MainActor private func waitForStatus(_ message: String, or alternative: String? = nil, in app: XCUIApplication) {
         // The transfer bar is a combined StaticText in #20's actual tree.
         // Search that precise type; a full remote hierarchy can take >60 s.
         let status = app.staticTexts["transferMessage"]
-        let predicate = NSPredicate(format: "exists == true AND label CONTAINS %@", message)
+        let predicate: NSPredicate
+        if let alternative {
+            predicate = NSPredicate(format: "exists == true AND (label CONTAINS %@ OR label CONTAINS %@)", message, alternative)
+        } else {
+            predicate = NSPredicate(format: "exists == true AND label CONTAINS %@", message)
+        }
         let changed = XCTNSPredicateExpectation(predicate: predicate, object: status)
         let result = XCTWaiter.wait(for: [changed], timeout: 75)
         guard result == .completed else {
@@ -156,7 +195,13 @@ final class FolderUITests: XCTestCase {
         let app = launchAskMode()
         tap(app.buttons["asset-13"])
         cancelExport(app)
-        waitForStatus("Сохранение отменено", in: app)
+        waitForStatus("Сохранение отменено", or: "«Файлы» закрылись без подтверждения", in: app)
+        // The real Cancel button was tapped, native Files disappeared, and
+        // the transfer must release the controls even if iOS omitted its
+        // dismissal delegate. CI separately requires zero output files.
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == true AND enabled == true"),
+                                              object: app.buttons["asset-12"])
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 30), .completed, "Cancellation must release download controls")
     }
 
     @MainActor func testAskSaveProducesOnlyOneExternalFile() {

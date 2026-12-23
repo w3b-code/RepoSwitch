@@ -247,6 +247,50 @@ struct Tests {
         }
     }
 
+    private static func checkFilesDismissalMonitor() {
+        var monitor = FilesDismissalMonitor()
+        // The picker is not considered dismissed before it is presented.
+        for _ in 0..<79 {
+            precondition(monitor.observe(attached: false, presentationCompleted: false,
+                adaptiveDismissed: false, transitioning: false, foreground: true) == .wait)
+        }
+        precondition(monitor.observe(attached: false, presentationCompleted: false,
+            adaptiveDismissed: false, transitioning: false, foreground: true) == .presentationFailed)
+        // A visible picker, interrupted animation, and backgrounding cannot
+        // advance the dismissal grace period.
+        monitor = FilesDismissalMonitor()
+        for _ in 0..<100 {
+            precondition(monitor.observe(attached: true, presentationCompleted: true,
+                adaptiveDismissed: false, transitioning: false, foreground: true) == .wait)
+        }
+        for _ in 0..<47 {
+            precondition(monitor.observe(attached: false, presentationCompleted: true,
+                adaptiveDismissed: false, transitioning: false, foreground: true) == .wait)
+        }
+        for _ in 0..<60 {
+            precondition(monitor.observe(attached: false, presentationCompleted: true,
+                adaptiveDismissed: false, transitioning: true, foreground: true) == .wait)
+            precondition(monitor.observe(attached: false, presentationCompleted: true,
+                adaptiveDismissed: false, transitioning: false, foreground: false) == .wait)
+        }
+        for _ in 0..<47 {
+            precondition(monitor.observe(attached: false, presentationCompleted: true,
+                adaptiveDismissed: false, transitioning: false, foreground: true) == .wait)
+        }
+        precondition(monitor.observe(attached: false, presentationCompleted: true,
+            adaptiveDismissed: false, transitioning: false, foreground: true) == .unconfirmed)
+        // An explicit adaptive dismissal yields cancellation, but only
+        // after the same opportunity for the document delegate to reply.
+        monitor = FilesDismissalMonitor()
+        for _ in 0..<47 {
+            precondition(monitor.observe(attached: false, presentationCompleted: true,
+                adaptiveDismissed: true, transitioning: false, foreground: true) == .wait)
+        }
+        precondition(monitor.observe(attached: false, presentationCompleted: true,
+            adaptiveDismissed: true, transitioning: false, foreground: true) == .cancel)
+        print("PASS: missing Files callback monitor, no premature completion, transition/background grace, unknown vs explicit dismissal.")
+    }
+
     @MainActor
     private static func checkTransferUI(_ api: GitHub, _ tape: DownloadTape, _ repo: SavedRepo,
                                         _ token: String, _ root: URL) async throws {
@@ -323,19 +367,28 @@ struct Tests {
         try FileManager.default.createDirectory(at: userFolder, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: userFolder) }
         let final = userFolder.appendingPathComponent("app.ipa")
-        for succeeds in [true, false] {
+        for outcome in 0...2 {
             model.downloadReleaseAsset(file, repo: repo, release: release)
             await model.waitForDownload()
             guard let next = model.pendingExportID, let staged = model.takeExportForPresentation(id: next) else {
                 throw TestFailure.expectedFailure
             }
-            if succeeds {
+            if outcome == 0 {
                 try FileManager.default.copyItem(at: staged, to: final) // emulate Files' actual export
                 model.finishExport(id: next, result: .success(final))
                 guard case .finished(nil)? = model.download?.phase else { throw TestFailure.expectedFailure }
             } else {
-                model.finishExport(id: next, result: .failure(TestFailure.expectedFailure))
+                let error: Error
+                if outcome == 1 { error = TestFailure.expectedFailure }
+                else { error = FilesPickerFailure.dismissedWithoutResult }
+                model.finishExport(id: next, result: .failure(error))
                 guard case .failed? = model.download?.phase else { throw TestFailure.expectedFailure }
+                if outcome == 2 {
+                    let message = model.download?.message
+                    precondition(message?.contains("без подтверждения") == true)
+                    model.finishExport(id: next, result: .success(final))
+                    precondition(model.download?.message == message)
+                }
             }
             let finalBytes = try Data(contentsOf: final)
             precondition(finalBytes == bytes && !FileManager.default.fileExists(atPath: staged.path))
@@ -661,6 +714,7 @@ struct Tests {
         precondition(remainingFiles == ["Downloads"])
         print("PASS: inline assets, unavailable badge, bounded Actions 415 recovery, no metadata retry on Releases, rate limit, ZIP end record and temporary file cleanup.")
         #if canImport(Darwin)
+        checkFilesDismissalMonitor()
         try await checkTransferUI(downloader, downloads, repo, token, temporaryRoot.appendingPathComponent("TransferTest"))
         // Saved folder is a bookmark, not a path string, and corrupted data
         // does not silently revert to the app's Downloads directory.

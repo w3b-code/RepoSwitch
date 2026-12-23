@@ -399,6 +399,8 @@ final class Repos: ObservableObject {
         } catch {
             if (error as? CocoaError)?.code == .fileReadUnknown {
                 selectionError = "Система вернула пустой список папок. Попробуйте «Спрашивать каждый раз»."
+            } else if error is FilesPickerFailure {
+                selectionError = "«Файлы» закрылись, не подтвердив выбор. Настройка не изменена."
             } else if (error as? CocoaError)?.code != .userCancelled {
                 selectionError = "«Файлы» не вернули папку. Выберите «Спрашивать каждый раз», чтобы сохранить файл через кнопку «Сохранить»."
             }
@@ -475,6 +477,9 @@ final class Repos: ObservableObject {
         case .failure(let error) where (error as? CocoaError)?.code == .userCancelled:
             download?.phase = .empty
             download?.message = "Сохранение отменено. Файл не сохранён."
+        case .failure(let error) where error is FilesPickerFailure:
+            download?.phase = .failed
+            download?.message = "«Файлы» закрылись без подтверждения. Проверьте выбранную папку перед повторной загрузкой."
         default:
             download?.phase = .failed
             download?.message = "«Файлы» не подтвердили сохранение. Попробуйте снова."
