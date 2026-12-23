@@ -297,7 +297,28 @@ enum RepoError: LocalizedError {
     }
 }
 
-final class NoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+struct DownloadProgress: Sendable, Equatable {
+    let received: Int64
+    let total: Int64?
+
+    init(received: Int64, expected: Int64, fallback: Int64) {
+        self.received = max(0, received)
+        let size = expected > 0 ? expected : fallback
+        total = size > 0 && size >= received ? size : nil
+    }
+
+    var fraction: Double? { total.map { Double(received) / Double($0) } }
+
+    var amount: String {
+        let bytes = ByteCountFormatter.string(fromByteCount: received, countStyle: .file)
+        guard let total else { return bytes }
+        return bytes + " из " + ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+    }
+}
+
+typealias DownloadReport = @Sendable (Int64, Int64) -> Void
+
+class NoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest,
@@ -306,15 +327,38 @@ final class NoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     }
 }
 
+private final class FileObserver: NoRedirect, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let report: DownloadReport
+    private var lastUpdate: TimeInterval = 0
+
+    init(_ report: @escaping DownloadReport) { self.report = report }
+
+    // One observer per request. URLSession uses a serial delegate queue.
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        guard (downloadTask.response as? HTTPURLResponse)?.statusCode == 200 else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastUpdate >= 0.1 || totalBytesWritten == totalBytesExpectedToWrite else { return }
+        lastUpdate = now
+        report(totalBytesWritten, totalBytesExpectedToWrite)
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {
+        // The async download(for:delegate:) caller owns the temporary file.
+    }
+}
+
 struct GitHub: Sendable {
     var transport: @Sendable (URLRequest) async throws -> (Data, URLResponse)
-    var downloadTransport: @Sendable (URLRequest) async throws -> (URL, URLResponse)
+    var downloadTransport: @Sendable (URLRequest, @escaping DownloadReport) async throws -> (URL, URLResponse)
     init(transport: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse)) {
         self.transport = transport
-        self.downloadTransport = { _ in throw RepoError.downloadInvalid }
+        self.downloadTransport = { _, _ in throw RepoError.downloadInvalid }
     }
     init(transport: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse),
-         downloadTransport: @escaping @Sendable (URLRequest) async throws -> (URL, URLResponse)) {
+         downloadTransport: @escaping @Sendable (URLRequest, @escaping DownloadReport) async throws -> (URL, URLResponse)) {
         self.transport = transport
         self.downloadTransport = downloadTransport
     }
@@ -334,7 +378,7 @@ struct GitHub: Sendable {
         fileConfig.timeoutIntervalForResource = 900
         let files = URLSession(configuration: fileConfig, delegate: NoRedirect(), delegateQueue: nil)
         return GitHub(transport: { try await session.data(for: $0) },
-                      downloadTransport: { try await files.download(for: $0) })
+                      downloadTransport: { try await files.download(for: $0, delegate: FileObserver($1)) })
     }()
 
     static func name(_ input: String) throws -> String {
@@ -663,7 +707,8 @@ struct GitHub: Sendable {
 
     /// Download to a temporary file using URLSessionDownloadTask. Repos commits
     /// it to Documents only if the same token/repository is still selected.
-    func download(repo: SavedRepo, asset: DownloadAsset, token: String) async throws -> URL {
+    func download(repo: SavedRepo, asset: DownloadAsset, token: String,
+                  progress: @escaping @Sendable (DownloadProgress) -> Void = { _ in }) async throws -> URL {
         _ = try await read(repo: repo, token: token)
         guard asset.assetID > 0, asset.bytes >= 0, Self.safeFilename(asset.name) else { throw RepoError.downloadInvalid }
         let name = try Self.name(repo.name)
@@ -680,7 +725,9 @@ struct GitHub: Sendable {
         var redirects = 0
         while redirects <= 3 {
             try Task.checkCancellation()
-            let (file, response) = try await downloadTransport(request)
+            let (file, response) = try await downloadTransport(request) { received, expected in
+                progress(DownloadProgress(received: received, expected: expected, fallback: asset.bytes))
+            }
             var keep = false
             defer { if !keep { try? FileManager.default.removeItem(at: file) } }
             guard let http = response as? HTTPURLResponse else { throw RepoError.downloadInvalid }

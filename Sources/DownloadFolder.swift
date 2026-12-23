@@ -8,11 +8,26 @@ struct SharedDownloadFolder: Codable, Equatable, Sendable {
 
 enum DownloadDestination: Equatable, Sendable {
     case appFolder
+    case appRoot
     case selected(SharedDownloadFolder)
     case invalidBookmark
 
+    // Keep the existing bookmark format. The app container can move on upgrade,
+    // so its two built-in locations are identified without an absolute path.
+    private static let rootMarker = Data("RepoSwitch.Documents.v1".utf8)
+
+    func encoded() throws -> Data? {
+        switch self {
+        case .appFolder: return nil
+        case .appRoot: return Self.rootMarker
+        case .selected(let folder): return try JSONEncoder().encode(folder)
+        case .invalidBookmark: throw RepoError.downloadFolderAccess
+        }
+    }
+
     static func restore(_ stored: Data?) -> Self {
         guard let stored else { return .appFolder }
+        if stored == rootMarker { return .appRoot }
         guard let folder = try? JSONDecoder().decode(SharedDownloadFolder.self, from: stored),
               !folder.bookmark.isEmpty, !folder.label.isEmpty else { return .invalidBookmark }
         return .selected(folder)
@@ -20,6 +35,7 @@ enum DownloadDestination: Equatable, Sendable {
 
     var label: String {
         switch self {
+        case .appRoot: return "Файлы → На iPhone → RepoSwitch"
         case .appFolder: return "Файлы → На iPhone → RepoSwitch → Downloads"
         case .selected(let folder): return folder.label
         case .invalidBookmark: return "Выбранная папка недоступна"
@@ -27,13 +43,31 @@ enum DownloadDestination: Equatable, Sendable {
     }
 
     var isShared: Bool {
-        if case .appFolder = self { return false }
-        return true
+        switch self {
+        case .appRoot, .appFolder: return false
+        case .selected, .invalidBookmark: return true
+        }
+    }
+
+    static func selecting(_ url: URL, documents: URL?, access: SharedFolderAccess = .live) throws -> Self {
+        guard url.isFileURL else { throw RepoError.downloadFolderAccess }
+        // Files can return /private/var/... for the same /var/... container.
+        if let documents {
+            let local = documents.resolvingSymlinksInPath().standardizedFileURL
+            let picked = url.resolvingSymlinksInPath().standardizedFileURL.path
+            if picked == local.path { return .appRoot }
+            if picked == local.appendingPathComponent("Downloads", isDirectory: true).path { return .appFolder }
+        }
+        let destination = Self.selected(try access.select(url))
+        // Check the persisted grant after releasing the picker grant. Never
+        // replace a working setting with a bookmark that cannot be reopened.
+        try destination.validate(access: access)
+        return destination
     }
 
     func validate(access: SharedFolderAccess = .live) throws {
         switch self {
-        case .appFolder: return
+        case .appFolder, .appRoot: return
         case .invalidBookmark: throw RepoError.downloadFolderAccess
         case .selected(let folder):
             try access.withFolder(folder.bookmark) { url in
@@ -45,8 +79,9 @@ enum DownloadDestination: Equatable, Sendable {
     func save(temporary: URL, name: String, appDirectory: URL,
               access: SharedFolderAccess = .live) throws -> SavedDownload {
         switch self {
-        case .appFolder:
-            let file = try GitHub.saveDownload(temporary, name: name, directory: appDirectory)
+        case .appFolder, .appRoot:
+            let directory = self == .appRoot ? appDirectory.deletingLastPathComponent() : appDirectory
+            let file = try GitHub.saveDownload(temporary, name: name, directory: directory)
             return SavedDownload(url: file, label: label, inAppFolder: true)
         case .invalidBookmark:
             throw RepoError.downloadFolderAccess
@@ -95,6 +130,9 @@ struct SharedFolderAccess {
     var resolve: (Data) throws -> (URL, Bool)
     var begin: (URL) -> Bool
     var end: (URL) -> Void
+    var bookmark: (URL) throws -> Data = {
+        try $0.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
+    }
 
     static var live: Self {
         Self(resolve: { data in
@@ -121,12 +159,12 @@ struct SharedFolderAccess {
 
     /// Apple's iOS directory-picker pattern uses a minimal bookmark preserving
     /// the implicitly granted security scope, not the macOS-only explicit flag.
-    static func select(_ url: URL) throws -> SharedDownloadFolder {
-        guard url.isFileURL, url.startAccessingSecurityScopedResource() else { throw RepoError.downloadFolderAccess }
-        defer { url.stopAccessingSecurityScopedResource() }
+    func select(_ url: URL) throws -> SharedDownloadFolder {
+        guard url.isFileURL, begin(url) else { throw RepoError.downloadFolderAccess }
+        defer { end(url) }
         do {
-            let name = try inspect(url)
-            let data = try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
+            let name = try Self.inspect(url)
+            let data = try bookmark(url)
             guard !data.isEmpty else { throw RepoError.downloadFolderAccess }
             return SharedDownloadFolder(bookmark: data, label: name)
         } catch { throw RepoError.downloadFolderAccess }
@@ -144,8 +182,8 @@ struct SharedFolderAccess {
 
     fileprivate static func directoryLabel(_ directory: URL) throws -> String {
         guard directory.isFileURL,
-              let values = try? directory.resourceValues(forKeys: [.isDirectoryKey, .nameKey]),
-              values.isDirectory == true else { throw RepoError.downloadFolderAccess }
+              let values = try? directory.resourceValues(forKeys: [.isDirectoryKey, .nameKey, .isWritableKey]),
+              values.isDirectory == true, values.isWritable != false else { throw RepoError.downloadFolderAccess }
         let name = values.name ?? directory.lastPathComponent
         let cloud = (try? directory.resourceValues(forKeys: [.isUbiquitousItemKey]))?.isUbiquitousItem == true
         return (cloud ? "iCloud Drive → " : "Файлы → ") + (name.isEmpty ? "Выбранная папка" : name)

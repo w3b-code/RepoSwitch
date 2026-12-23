@@ -97,7 +97,10 @@ struct ContentView: View {
             .onChange(of: model.hasToken) {
                 if !$0 { expanded = []; expandedReleases = []; panelSelections = [:] }
             }
-            .sheet(isPresented: $settings, onDismiss: { draftToken = "" }) { settingsSheet }
+            .navigationDestination(isPresented: $settings) { settingsView }
+            .onChange(of: settings) { visible in
+                if !visible { draftToken = ""; choosingDownloadFolder = false }
+            }
             .sheet(item: $model.downloadChoice) { choice in downloadSheet(choice) }
             .confirmationDialog("Снять замок?", isPresented: $unlockConfirmation, titleVisibility: .visible, presenting: unlockingRepo) { repo in
                 Button("Снять замок") { model.unlock(repo, confirmed: true); unlockingRepo = nil }
@@ -612,99 +615,97 @@ struct ContentView: View {
         }
     }
 
-    private var settingsSheet: some View {
-        NavigationStack {
-            Form {
-                Section("Папка загрузок") {
-                    Text(model.downloadDestination.label).font(.subheadline)
-                    if let problem = model.downloadFolderProblem {
-                        Text(problem).font(.footnote).foregroundStyle(.red)
-                    }
-                    Button {
-                        choosingDownloadFolder = true
-                    } label: { Label("Выбрать папку в Файлах", systemImage: "folder") }
-                    .disabled(model.downloadBusy)
-                    if model.downloadDestination.isShared {
-                        Button("Вернуть папку RepoSwitch") { model.resetDownloadFolder() }
-                            .disabled(model.downloadBusy)
-                    }
-                    Text("Выберите общую папку «Загрузки» на iPhone или в iCloud Drive. Следующие файлы будут сохраняться туда автоматически. При потере доступа приложение попросит выбрать папку заново.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                Section("Доступ к GitHub") {
-                    if model.hasToken { Label("Токен хранится на этом iPhone", systemImage: "checkmark.shield") }
-                    SecureField("github_pat_…", text: $draftToken)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    Link(destination: URL(string: "https://github.com/settings/personal-access-tokens/new")!) {
-                        Label("Создать токен на GitHub", systemImage: "safari")
-                    }
-                    Text("Выберите только нужные репозитории и права Administration: Read and write, Actions: Read-only (для сборок и файлов) и Contents: Read-only (для Releases). Токен хранится в Связке ключей; пароль и коды 2FA приложению не нужны.")
-                        .font(.footnote)
-                    Toggle("Указать дату вручную", isOn: $manualDateOn)
-                    if manualDateOn {
-                        DatePicker("Действует до", selection: $draftDate, displayedComponents: .date)
-                    }
-                    if let formError { Text(formError).foregroundStyle(.red) }
-                    if model.hasToken {
-                        Button("Удалить токен с iPhone", role: .destructive) { model.removeToken(); draftToken = ""; settings = false }
-                            .disabled(model.savingFile || model.busy)
+    private var folderSettings: some View {
+        Section {
+            Button {
+                model.resetDownloadFolder()
+            } label: {
+                HStack {
+                    Label("RepoSwitch → Downloads", systemImage: "folder")
+                    Spacer()
+                    if model.downloadDestination == .appFolder {
+                        Image(systemName: "checkmark").accessibilityLabel("Выбрано")
                     }
                 }
             }
-            .navigationTitle("Настройки")
-            .navigationBarTitleDisplayMode(.inline)
-            .sheet(isPresented: $choosingDownloadFolder) {
-                DownloadFolderPicker { url in
-                    if let url { model.selectDownloadFolder(url) }
-                    choosingDownloadFolder = false
+            .disabled(model.downloadBusy)
+            Button {
+                choosingDownloadFolder = true
+            } label: {
+                HStack {
+                    Label("Выбрать папку в «Файлах»", systemImage: "folder.badge.plus")
+                    Spacer()
+                    if model.checkingFolder { ProgressView() }
+                    else if model.downloadDestination != .appFolder {
+                        Image(systemName: "checkmark").accessibilityLabel("Выбрано")
+                    }
                 }
             }
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { settings = false } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Сохранить") {
-                        do {
-                            let manual = manualDateOn ? draftDate : nil
-                            if draftToken.isEmpty {
-                                model.updateManualExpiration(manual)
-                            } else {
-                                try model.saveToken(draftToken, manualDate: manual)
-                            }
-                            draftToken = ""
-                            settings = false
-                            Task { await refreshAll() }
-                        } catch { formError = error.localizedDescription }
-                    }.disabled(model.savingFile || model.busy || (draftToken.isEmpty && !model.hasToken))
+            .disabled(model.downloadBusy)
+            if let error = model.selectionError ?? model.downloadFolderProblem {
+                Text(error).font(.footnote).foregroundStyle(.red)
+            }
+        } header: {
+            Text("Папка загрузок")
+        } footer: {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(model.downloadDestination.label).fontWeight(.medium)
+                if model.checkingFolder {
+                    Text("Проверяем доступ к папке…")
+                } else if model.downloadBusy {
+                    Text("Папку можно сменить после завершения загрузки.")
+                } else {
+                    Text("Для общей папки зайдите в «Загрузки» и нажмите «Открыть». Выбор применяется сразу.")
                 }
             }
         }
     }
-}
 
-
-/// Open a directory in place so the system grants the real security-scoped
-/// URL. Using asCopy:true would copy instead of grant persistent access.
-private struct DownloadFolderPicker: UIViewControllerRepresentable {
-    let finish: (URL?) -> Void
-
-    func makeCoordinator() -> Coordinator { Coordinator(finish: finish) }
-
-    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
-        picker.allowsMultipleSelection = false
-        picker.delegate = context.coordinator
-        return picker
-    }
-
-    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
-
-    final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        let finish: (URL?) -> Void
-        init(finish: @escaping (URL?) -> Void) { self.finish = finish }
-        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            finish(urls.first)
+    private var settingsView: some View {
+        Form {
+            folderSettings
+            Section("Доступ к GitHub") {
+                if model.hasToken { Label("Токен хранится на этом iPhone", systemImage: "checkmark.shield") }
+                SecureField("github_pat_…", text: $draftToken)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                Link(destination: URL(string: "https://github.com/settings/personal-access-tokens/new")!) {
+                    Label("Создать токен на GitHub", systemImage: "safari")
+                }
+                Text("Выберите только нужные репозитории и права Administration: Read and write, Actions: Read-only (для сборок и файлов) и Contents: Read-only (для Releases). Токен хранится в Связке ключей; пароль и коды 2FA приложению не нужны.")
+                    .font(.footnote)
+                Toggle("Указать дату вручную", isOn: $manualDateOn)
+                if manualDateOn {
+                    DatePicker("Действует до", selection: $draftDate, displayedComponents: .date)
+                }
+                if let formError { Text(formError).foregroundStyle(.red) }
+                if model.hasToken {
+                    Button("Удалить токен с iPhone", role: .destructive) { model.removeToken(); draftToken = ""; settings = false }
+                        .disabled(model.savingFile || model.busy)
+                }
+            }
         }
-        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { finish(nil) }
+        .navigationTitle("Настройки")
+        .navigationBarTitleDisplayMode(.inline)
+        .fileImporter(isPresented: $choosingDownloadFolder, allowedContentTypes: [.folder]) { result in
+            Task { await model.selectDownloadFolder(result) }
+        }
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Сохранить") {
+                    do {
+                        let manual = manualDateOn ? draftDate : nil
+                        if draftToken.isEmpty {
+                            model.updateManualExpiration(manual)
+                        } else {
+                            try model.saveToken(draftToken, manualDate: manual)
+                        }
+                        draftToken = ""
+                        settings = false
+                        Task { await refreshAll() }
+                    } catch { formError = error.localizedDescription }
+                }.disabled(model.savingFile || model.busy || (draftToken.isEmpty && !model.hasToken))
+            }
+        }
     }
 }
 
@@ -819,7 +820,9 @@ private struct TransferBar: View {
             HStack(spacing: 10) {
                 Group {
                     switch status.phase {
-                    case .loading, .saving: ProgressView()
+                    case .loading, .saving:
+                        if status.progress == nil { ProgressView() }
+                        else { Image(systemName: "arrow.down.circle.fill").foregroundStyle(Color.accentColor) }
                     case .finished: Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
                     case .failed: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
                     case .empty: Image(systemName: "info.circle").foregroundStyle(.secondary)
@@ -830,7 +833,20 @@ private struct TransferBar: View {
                     Text(status.repo.name).font(.caption).foregroundStyle(.secondary)
                         .lineLimit(1).truncationMode(.middle)
                     Text(status.message).font(.footnote.weight(.medium))
+                        .lineLimit(status.progress == nil ? nil : 2).truncationMode(.middle)
                         .fixedSize(horizontal: false, vertical: true)
+                    if let progress = status.progress {
+                        ProgressView(value: progress.fraction).progressViewStyle(.linear)
+                            .padding(.vertical, 3)
+                        HStack {
+                            Text(progress.amount).foregroundStyle(.secondary)
+                            Spacer(minLength: 4)
+                            if let fraction = progress.fraction {
+                                Text("\(Int(fraction * 100))%").fontWeight(.semibold)
+                            }
+                        }
+                        .font(.caption.monospacedDigit())
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityElement(children: .combine)

@@ -202,9 +202,51 @@ private actor DownloadTape {
     }
 }
 
+private final class ProgressLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [DownloadProgress] = []
+
+    func append(_ received: Int64, _ total: Int64) {
+        lock.lock()
+        defer { lock.unlock() }
+        values.append(DownloadProgress(received: received, expected: total, fallback: 0))
+    }
+
+    func snapshot() -> [DownloadProgress] {
+        lock.lock()
+        defer { lock.unlock() }
+        return values
+    }
+}
+
 @main
 struct Tests {
     #if canImport(Darwin)
+    private static func checkLiveProgress() async throws {
+        guard let raw = ProcessInfo.processInfo.environment["REPOSWITCH_TEST_PORT"],
+              let port = UInt16(raw) else { return }
+        let base = URL(string: "http://127.0.0.1:\(port)")!
+        let log = ProgressLog()
+        for path in ["redirect", "payload"] {
+            let request = URLRequest(url: base.appendingPathComponent(path))
+            let (file, response) = try await GitHub.live.downloadTransport(request) { log.append($0, $1) }
+            defer { try? FileManager.default.removeItem(at: file) }
+            let status = (response as? HTTPURLResponse)?.statusCode
+            if path == "redirect" {
+                precondition(status == 302 && log.snapshot().isEmpty)
+            } else {
+                let updates = log.snapshot()
+                precondition(status == 200 && updates.count > 1)
+                precondition(updates.allSatisfy { $0.total == 1_048_576 })
+                precondition(updates.contains { $0.received > 0 && $0.received < 1_048_576 })
+                precondition(updates.last?.received == 1_048_576)
+                let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize
+                precondition(size == 1_048_576)
+                print("PASS: URLSession delivered \(updates.count) progress updates for 1 MiB, skipped redirect, retained temporary file.")
+            }
+        }
+    }
+
     @MainActor
     private static func checkTransferUI(_ api: GitHub, _ tape: DownloadTape, _ repo: SavedRepo,
                                         _ token: String, _ root: URL) async throws {
@@ -213,6 +255,21 @@ struct Tests {
         defer { defaults.removePersistentDomain(forName: suite) }
         let model = Repos(api: api, defaults: defaults, readToken: { token }, documents: root)
         model.entries = [repo]
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        await model.selectDownloadFolder(.success(root))
+        precondition(model.downloadDestination == .appRoot && model.selectionError == nil)
+        let reopened = Repos(api: api, defaults: defaults, readToken: { token }, documents: root)
+        precondition(reopened.downloadDestination == .appRoot)
+        await model.selectDownloadFolder(.failure(CocoaError(.userCancelled)))
+        precondition(model.downloadDestination == .appRoot && model.selectionError == nil)
+        await model.selectDownloadFolder(.success(URL(string: "https://example.com/")!))
+        precondition(model.downloadDestination == .appRoot && model.selectionError != nil)
+        await model.selectDownloadFolder(.success(root.appendingPathComponent("Downloads", isDirectory: true)))
+        precondition(model.downloadDestination == .appFolder && model.selectionError == nil)
+        await model.selectDownloadFolder(.success(root))
+        model.resetDownloadFolder()
+        precondition(model.downloadDestination == .appFolder && !model.checkingFolder)
+        print("PASS: application folder, default Downloads, cancellation, failure preserves selection and reset.")
         await tape.configure("inline")
         await model.refreshReleases(repo)
         let key = ReleaseKey(repositoryID: repo.id, releaseID: 55)
@@ -263,6 +320,14 @@ struct Tests {
     #endif
 
     static func main() async throws {
+        precondition(DownloadProgress(received: 40, expected: 80, fallback: 100).fraction == 0.5)
+        precondition(DownloadProgress(received: 40, expected: -1, fallback: 100).fraction == 0.4)
+        precondition(DownloadProgress(received: 40, expected: -1, fallback: 0).fraction == nil)
+        precondition(DownloadProgress(received: 101, expected: -1, fallback: 100).fraction == nil)
+        precondition(DownloadProgress(received: 0, expected: 0, fallback: 0).fraction == nil)
+        #if canImport(Darwin)
+        try await checkLiveProgress()
+        #endif
         let token = "github_pat_mock_only_" + String(repeating: "A", count: 40)
         let repo = SavedRepo(id: 7, name: "example/demo")
         let iso = ISO8601DateFormatter().date(from: "2027-01-02T03:04:05Z")
@@ -418,7 +483,11 @@ struct Tests {
         defer { try? FileManager.default.removeItem(at: temporaryRoot) }
         let downloads = DownloadTape(directory: temporaryRoot)
         let downloader = GitHub(transport: { try await downloads.listing($0) },
-                                downloadTransport: { try await downloads.download($0) })
+                                downloadTransport: { request, report in
+                                    let result = try await downloads.download(request)
+                                    if (result.1 as? HTTPURLResponse)?.statusCode == 200 { report(2, -1) }
+                                    return result
+                                })
         let artifacts = try await downloader.artifacts(repo: repo, runID: 99, token: token)
         precondition(artifacts.map(\.name) == ["Build.zip", "Second.zip"])
         let feed = try await downloader.recentReleases(repo: repo, token: token)
@@ -551,6 +620,23 @@ struct Tests {
             precondition(url == folder)
             stopped += 1
         })
+        var picker = granted
+        picker.bookmark = { url in
+            precondition(url == folder)
+            return bookmark
+        }
+        let selection = try DownloadDestination.selecting(folder, documents: destination, access: picker)
+        precondition(selection == chosen && started == 2 && stopped == 2)
+        let restoredSelection = try DownloadDestination.restore(selection.encoded())
+        precondition(restoredSelection == chosen)
+        picker.resolve = { _ in (folder, true) }
+        do {
+            _ = try DownloadDestination.selecting(folder, documents: destination, access: picker)
+            throw TestFailure.expectedFailure
+        } catch RepoError.downloadFolderAccess { }
+        precondition(started == 3 && stopped == 3)
+        started = 0
+        stopped = 0
         try chosen.validate(access: granted)
         precondition(started == 1 && stopped == 1)
         let staged = temporaryRoot.appendingPathComponent("staged")

@@ -28,7 +28,7 @@ for flavor in ('project', 'target'):
     for config in ('Debug', 'Release'):
         settings = 'ALWAYS_SEARCH_USER_PATHS = NO; SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 16.0; SWIFT_VERSION = 5.0;'
         if flavor == 'target':
-            settings += ' ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_CFBundleDisplayName = RepoSwitch; INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools"; INFOPLIST_KEY_UILaunchScreen_Generation = YES; INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES; PRODUCT_NAME = RepoSwitch; PRODUCT_BUNDLE_IDENTIFIER = "io.reposwitch.mobile"; TARGETED_DEVICE_FAMILY = 1; MARKETING_VERSION = 1.3.1; CURRENT_PROJECT_VERSION = 7; INFOPLIST_FILE = Info.plist;'
+            settings += ' ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_CFBundleDisplayName = RepoSwitch; INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools"; INFOPLIST_KEY_UILaunchScreen_Generation = YES; INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES; PRODUCT_NAME = RepoSwitch; PRODUCT_BUNDLE_IDENTIFIER = "io.reposwitch.mobile"; TARGETED_DEVICE_FAMILY = 1; MARKETING_VERSION = 1.3.2; CURRENT_PROJECT_VERSION = 8; INFOPLIST_FILE = Info.plist;'
         if config == 'Debug':
             settings += ' SWIFT_OPTIMIZATION_LEVEL = "-Onone";'
         add(flavor + config, f'isa = XCBuildConfiguration; name = {config}; buildSettings = {{ {settings} }};')

@@ -41,6 +41,7 @@ struct DownloadStatus {
     let target: DownloadTarget
     var message: String
     var phase: Phase = .loading
+    var progress: DownloadProgress?
 }
 
 @MainActor
@@ -72,7 +73,7 @@ final class Repos: ObservableObject {
     @Published var downloadChoice: DownloadChoice?
     @Published private(set) var download: DownloadStatus?
     private var transfer: Task<Void, Never>?
-    var downloadBusy: Bool { download?.phase.active == true || downloadChoice != nil }
+    var downloadBusy: Bool { checkingFolder || download?.phase.active == true || downloadChoice != nil }
     var savingFile: Bool { download?.phase.saving == true }
 
     func isDownloading(_ repo: SavedRepo, _ target: DownloadTarget) -> Bool {
@@ -81,6 +82,8 @@ final class Repos: ObservableObject {
 
     @Published private(set) var downloadDestination: DownloadDestination
     @Published private(set) var downloadFolderProblem: String?
+    @Published private(set) var checkingFolder = false
+    @Published private(set) var selectionError: String?
     private let api: GitHub
     private let defaults: UserDefaults
     private let readToken: () throws -> String?
@@ -367,14 +370,34 @@ final class Repos: ObservableObject {
         }
     }
 
-    func selectDownloadFolder(_ url: URL) {
+    func selectDownloadFolder(_ result: Result<URL, Error>) async {
         guard !downloadBusy else { return }
+        selectionError = nil
+        let url: URL
         do {
-            let folder = try SharedFolderAccess.select(url)
-            defaults.set(try JSONEncoder().encode(folder), forKey: Self.folderKey)
-            downloadDestination = .selected(folder)
+            url = try result.get()
+        } catch {
+            if (error as? CocoaError)?.code != .userCancelled {
+                selectionError = "Не удалось открыть папку в «Файлах». Попробуйте выбрать её ещё раз."
+            }
+            return
+        }
+
+        checkingFolder = true
+        defer { checkingFolder = false }
+        let documents = self.documents
+        do {
+            // File providers can block while resolving bookmarks. Keep their
+            // work off the UI thread, after Files has dismissed its picker.
+            let choice = try await Task.detached(priority: .userInitiated) {
+                try DownloadDestination.selecting(url, documents: documents)
+            }.value
+            defaults.set(try choice.encoded(), forKey: Self.folderKey)
+            downloadDestination = choice
             downloadFolderProblem = nil
-        } catch { downloadFolderProblem = Self.downloadError(error) }
+        } catch {
+            selectionError = "Нет доступа к этой папке для записи. Выберите другую папку или создайте подпапку в «Загрузках». Текущая настройка сохранена."
+        }
     }
 
     func resetDownloadFolder() {
@@ -382,6 +405,7 @@ final class Repos: ObservableObject {
         defaults.removeObject(forKey: Self.folderKey)
         downloadDestination = .appFolder
         downloadFolderProblem = nil
+        selectionError = nil
     }
 
     func dismissDownload() {
@@ -449,14 +473,22 @@ final class Repos: ObservableObject {
                 try await Task.detached(priority: .utility) { try destination.validate() }.value
                 guard download?.id == status.id else { return }
                 downloadFolderProblem = nil
-                download?.message = "Скачивается \(file.name) · \(file.displaySize)"
-                let temporary = try await api.download(repo: repo, asset: file, token: key)
+                download?.message = file.name
+                download?.progress = DownloadProgress(received: 0, expected: file.bytes, fallback: 0)
+                let temporary = try await api.download(repo: repo, asset: file, token: key) { [weak self] update in
+                    Task { @MainActor in
+                        guard let self, self.download?.id == status.id,
+                              let prior = self.download?.progress, update.received >= prior.received else { return }
+                        self.download?.progress = update
+                    }
+                }
                 defer { try? FileManager.default.removeItem(at: temporary) }
                 guard download?.id == status.id else { return }
                 guard let documents else {
                     throw RepoError.downloadStorage
                 }
                 let folder = documents.appendingPathComponent("Downloads", isDirectory: true)
+                download?.progress = nil
                 download?.phase = .saving
                 download?.message = "Сохраняем \(file.name)…"
                 let saved = try await Task.detached(priority: .utility) {
@@ -467,6 +499,7 @@ final class Repos: ObservableObject {
                 download?.phase = .finished(saved.inAppFolder ? saved.url : nil)
             } catch {
                 guard download?.id == status.id else { return }
+                download?.progress = nil
                 download?.message = Self.downloadError(error)
                 download?.phase = .failed
                 if let problem = error as? RepoError, case .downloadFolderAccess = problem {
