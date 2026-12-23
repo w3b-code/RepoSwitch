@@ -16,37 +16,21 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
     private var presentationCompleted = false
     private var adaptiveDismissed = false
 
-    func chooseFolder(completion: @escaping (Result<URL, Error>) -> Void) {
+    func chooseFolder(forDownload: Bool = false, completion: @escaping (Result<URL, Error>) -> Void) {
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
         picker.allowsMultipleSelection = false
         #if targetEnvironment(simulator)
-        // Give XCUITest a known starting directory in an empty simulator.
-        if ProcessInfo.processInfo.arguments.contains("-folderFixture"),
-           let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
-            let folder = documents.appendingPathComponent("FolderTest", isDirectory: true)
+        // Give both real folder-picker tests and one-shot downloads a
+        // known starting directory in an empty simulator.
+        let args = ProcessInfo.processInfo.arguments
+        if let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first,
+           args.contains("-folderFixture") || (forDownload && args.contains("-downloadFixture")) {
+            let folder = documents.appendingPathComponent(forDownload ? "ExportFixture" : "FolderTest", isDirectory: true)
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             picker.directoryURL = folder
         }
         #endif
-        present(picker, completion: completion)
-    }
-
-    func export(_ file: URL, completion: @escaping (Result<URL, Error>) -> Void) {
-        guard file.isFileURL, FileManager.default.isReadableFile(atPath: file.path) else {
-            completion(.failure(RepoError.downloadStorage))
-            return
-        }
-        // The source is in private tmp, never Documents. Files creates the
-        // sole final copy; the model disposes of staging on every outcome.
-        let picker = UIDocumentPickerViewController(forExporting: [file], asCopy: true)
-        #if targetEnvironment(simulator)
-        if ProcessInfo.processInfo.arguments.contains("-downloadFixture"),
-           let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
-            let folder = documents.appendingPathComponent("ExportFixture", isDirectory: true)
-            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            picker.directoryURL = folder
-        }
-        #endif
+        fixtureEvent(forDownload ? "one-shot folder picker" : "fixed folder picker")
         present(picker, completion: completion)
     }
 
@@ -66,6 +50,7 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
         presenting = true
         callback = completion
         picker.delegate = self
+        fixtureEvent("presentation requested")
         picker.isModalInPresentation = true // Cancel remains available inside Files.
         presentation = Task { [weak self, weak picker, weak root] in
             guard let picker else { return }
@@ -85,6 +70,7 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
                     host.present(picker, animated: true) { [weak self, weak picker] in
                         guard let picker, self?.active === picker, self?.presentationID == id else { return }
                         self?.presentationCompleted = true
+                        self?.fixtureEvent("presentation completed")
                         picker.presentationController?.delegate = self
                     }
                     guard self?.active === picker, self?.presentationID == id else { return }
@@ -105,6 +91,7 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
         guard let picker = active,
               presentationController.presentedViewController === picker else { return }
         adaptiveDismissed = true
+        fixtureEvent("adaptive dismissal")
     }
 
     private func watchDismissal(of picker: UIDocumentPickerViewController,
@@ -112,14 +99,20 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
         dismissalWatch?.cancel()
         dismissalWatch = Task { [weak self, weak picker, weak host, weak scene] in
             var monitor = FilesDismissalMonitor()
+            #if targetEnvironment(simulator)
+            var lastSample = ""
+            #endif
             while !Task.isCancelled {
                 guard let picker, self?.active === picker, self?.presentationID == id else { return }
                 // During backgrounding and while Files animates away, a view
                 // can temporarily disappear. Inspect the presentation
                 // relationships as well as the window, not visibility alone.
-                let attached = picker.presentingViewController != nil
-                    || host?.presentedViewController === picker
-                    || picker.viewIfLoaded?.window != nil
+                let pickerLink = picker.presentingViewController != nil
+                let hostLink = host?.presentedViewController === picker
+                // The presenter relationships determine whether a modal
+                // remains attached. A remote picker can leave its view in a
+                // window after the host has detached it; log this separately.
+                let attached = pickerLink || hostLink
                 let transitioning = picker.isBeingPresented || picker.isBeingDismissed
                     || picker.transitionCoordinator != nil
                 let foreground = scene.map { $0.activationState == .foregroundActive }
@@ -128,6 +121,11 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
                     presentationCompleted: self?.presentationCompleted == true,
                     adaptiveDismissed: self?.adaptiveDismissed == true,
                     transitioning: transitioning, foreground: foreground)
+                #if targetEnvironment(simulator)
+                let hasWindow = picker.viewIfLoaded?.window != nil
+                let sample = "pickerLink=\(pickerLink) hostLink=\(hostLink) window=\(hasWindow) transition=\(transitioning) foreground=\(foreground) completed=\(self?.presentationCompleted == true) adaptive=\(self?.adaptiveDismissed == true)"
+                if sample != lastSample { self?.fixtureEvent(sample); lastSample = sample }
+                #endif
                 switch decision {
                 case .wait: break
                 case .unconfirmed:
@@ -150,6 +148,7 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
             finish(controller, .failure(CocoaError(.fileReadUnknown)))
             return
         }
+        fixtureEvent("document selection delegate")
         finish(controller, .success(url))
     }
 
@@ -158,11 +157,19 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
     }
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        fixtureEvent("document cancel delegate")
         finish(controller, .failure(CocoaError(.userCancelled)))
     }
 
     private func finish(_ picker: UIDocumentPickerViewController, _ result: Result<URL, Error>) {
         guard active === picker else { return }
+        switch result {
+        case .success: fixtureEvent("finish success")
+        case .failure(let error):
+            let outcome = (error as? CocoaError)?.code == .userCancelled ? "cancel" :
+                (error is FilesPickerFailure ? "dismissed without result" : "other failure")
+            fixtureEvent("finish " + outcome)
+        }
         presentation?.cancel()
         presentation = nil
         dismissalWatch?.cancel()
@@ -175,6 +182,27 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
         active = nil
         presenting = false
         completion?(result)
+    }
+
+    /// Persist only lifecycle booleans and event names in the synthetic
+    /// simulator fixture, never paths, tokens, file contents or real-device
+    /// diagnostics. CI prints this file on a test failure.
+    private func fixtureEvent(_ event: String) {
+        #if targetEnvironment(simulator)
+        guard ProcessInfo.processInfo.arguments.contains("-downloadFixture"),
+              let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
+        try? FileManager.default.createDirectory(at: caches, withIntermediateDirectories: true)
+        let log = caches.appendingPathComponent("RepoSwitch-FilesFixture.log")
+        if !FileManager.default.fileExists(atPath: log.path) {
+            _ = FileManager.default.createFile(atPath: log.path, contents: nil)
+        }
+        guard let handle = try? FileHandle(forWritingTo: log) else { return }
+        defer { try? handle.close() }
+        do {
+            try handle.seekToEnd()
+            try handle.write(contentsOf: Data((event + "\n").utf8))
+        } catch { }
+        #endif
     }
 }
 

@@ -16,9 +16,11 @@ workflows:
           export DEVELOPER_DIR=/Applications/Xcode-26.2.app/Contents/Developer
           work="$(mktemp -d "${TMPDIR:-/tmp}/reposwitch-codemagic.XXXXXX")"
           artifact="$CM_BUILD_DIR/build/codemagic-output/RepoSwitch-1.3.5-unsigned.ipa"
-          # This exact path belongs exclusively to this ephemeral build output.
+          diagnostic="$CM_BUILD_DIR/build/codemagic-output/RepoSwitch-fixture-diagnostics.zip"
+          mkdir -p "$(dirname "$diagnostic")"
+          # These exact paths belong exclusively to this ephemeral build output.
           # Do not let a cached/previous artifact survive any failing check.
-          rm -f "$artifact"
+          rm -f "$artifact" "$diagnostic"
           trap 'rm -rf "$work"' EXIT
 
           echo 'Checking selected Xcode and iOS SDKs'
@@ -84,17 +86,42 @@ workflows:
           printf 'Folder selection fixture' > "$fixture/Documents/ExternalFolderTest/marker.txt"
           xcrun simctl launch "$device" io.reposwitch.storagefixture
 
-          # On failure, print only known synthetic filenames as diagnostics.
+          # On failure the fixture-only accessibility hierarchy is printed by
+          # XCTest. Report only known synthetic filenames, not user data.
           if ! xcodebuild "${args[@]}" test-without-building; then
             testapp=$(xcrun simctl get_app_container "$device" io.reposwitch.mobile data || true)
             if [ -n "$testapp" ]; then
               for name in RepoSwitchSaveTest.txt RepoSwitchCancelTest.txt; do
                 printf 'Fixture %s, final files in app Documents: ' "$name"
                 find "$testapp/Documents" -name "$name" -type f | wc -l
-                printf 'Fixture %s, remaining app-owned staging: ' "$name"
+                printf 'Fixture %s, final files in external fixture: ' "$name"
+                find "$fixture/Documents" -name "$name" -type f | wc -l
+                printf 'Fixture %s, remaining legacy app-owned staging: ' "$name"
                 find "$testapp/tmp/RepoSwitch-PendingExports-v1" -name "$name" -type f 2>/dev/null | wc -l || true
               done
             fi
+            # Only synthetic simulator data; no real user token, path or files.
+            mkdir -p "$work/fixture-diagnostics"
+            if [ -n "$testapp" ]; then
+              for id in 12 13; do
+                if [ -f "$testapp/Library/Caches/RepoSwitch-FixtureFetch-$id" ]; then
+                  printf 'Fixture asset %s: byte transport called\n' "$id"
+                else
+                  printf 'Fixture asset %s: byte transport not called\n' "$id"
+                fi
+              done
+              trace="$testapp/Library/Caches/RepoSwitch-FilesFixture.log"
+              if [ -f "$trace" ]; then
+                cat "$trace"
+                cp "$trace" "$work/fixture-diagnostics/lifecycle.log"
+              fi
+            fi
+            for result in "$work"/test-build/Logs/Test/*.xcresult; do
+              [ -d "$result" ] || continue
+              xcrun xcresulttool export attachments --path "$result" --output-path "$work/fixture-diagnostics" --only-failures || true
+            done
+            # Retain diagnostic fixtures only on failure, never a partial IPA.
+            (cd "$work/fixture-diagnostics" && zip -qry "$diagnostic" .) || true
             exit 65
           fi
           testapp=$(xcrun simctl get_app_container "$device" io.reposwitch.mobile data)
@@ -104,7 +131,7 @@ workflows:
           app, helper = map(Path, sys.argv[1:])
           own = app / 'Documents'
           shared = helper / 'Documents' / 'ExternalFolderTest'
-          # One final output for the explicit Files export and one later,
+          # One final output for the one-shot selected folder and one later,
           # separate transfer straight to the persisted external directory.
           exported = helper / 'Documents' / 'AskExportTarget' / 'RepoSwitchSaveTest.txt'
           fixed = shared / 'RepoSwitchSaveTest.txt'
@@ -115,7 +142,9 @@ workflows:
           assert not list(own.rglob('RepoSwitchCancelTest*.txt'))
           assert not list((helper/'Documents').rglob('RepoSwitchCancelTest*.txt'))
           assert not list((app/'tmp/RepoSwitch-PendingExports-v1').glob('*'))
-          print('PASS: one file per save, zero on cancel, external bookmark after relaunch, no export staging left.')
+          assert (app/'Library/Caches/RepoSwitch-FixtureFetch-12').is_file()
+          assert not (app/'Library/Caches/RepoSwitch-FixtureFetch-13').exists(), 'cancelled choice must not fetch file bytes'
+          print('PASS: one file per save, no download on cancel, external bookmark after relaunch, no export staging left.')
           PY
 
           # Only after the UI tests and independent filesystem oracle pass,
@@ -129,3 +158,4 @@ workflows:
           mv "$work/RepoSwitch-1.3.5-unsigned.ipa" "$artifact"
     artifacts:
       - build/codemagic-output/RepoSwitch-1.3.5-unsigned.ipa
+      - build/codemagic-output/RepoSwitch-fixture-diagnostics.zip
