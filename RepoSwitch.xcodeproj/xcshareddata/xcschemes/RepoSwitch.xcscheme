@@ -5,8 +5,18 @@
       <BuildActionEntry buildForTesting="YES" buildForRunning="YES" buildForProfiling="YES" buildForArchiving="YES" buildForAnalyzing="YES">
         <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="34A04005BCAF206EEC990BD9" BuildableName="RepoSwitch.app" BlueprintName="RepoSwitch" ReferencedContainer="container:RepoSwitch.xcodeproj"/>
       </BuildActionEntry>
+      <BuildActionEntry buildForTesting="YES" buildForRunning="NO" buildForProfiling="NO" buildForArchiving="NO" buildForAnalyzing="NO">
+        <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="D3EF7DE562F9A4A34A9A0B05" BuildableName="FolderUITests.xctest" BlueprintName="FolderUITests" ReferencedContainer="container:RepoSwitch.xcodeproj"/>
+      </BuildActionEntry>
     </BuildActionEntries>
   </BuildAction>
+  <TestAction buildConfiguration="Debug" shouldUseLaunchSchemeArgsEnv="YES">
+    <Testables>
+      <TestableReference skipped="NO" parallelizable="NO">
+        <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="D3EF7DE562F9A4A34A9A0B05" BuildableName="FolderUITests.xctest" BlueprintName="FolderUITests" ReferencedContainer="container:RepoSwitch.xcodeproj"/>
+      </TestableReference>
+    </Testables>
+  </TestAction>
   <LaunchAction buildConfiguration="Debug">
     <BuildableProductRunnable runnableDebuggingMode="0">
       <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="34A04005BCAF206EEC990BD9" BuildableName="RepoSwitch.app" BlueprintName="RepoSwitch" ReferencedContainer="container:RepoSwitch.xcodeproj"/>

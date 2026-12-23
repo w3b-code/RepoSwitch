@@ -14,6 +14,15 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
     func chooseFolder(completion: @escaping (Result<URL, Error>) -> Void) {
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
         picker.allowsMultipleSelection = false
+        #if targetEnvironment(simulator)
+        // Give XCUITest a known starting directory in an empty simulator.
+        if ProcessInfo.processInfo.arguments.contains("-folderFixture"),
+           let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let folder = documents.appendingPathComponent("FolderTest", isDirectory: true)
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            picker.directoryURL = folder
+        }
+        #endif
         present(picker, completion: completion)
     }
 

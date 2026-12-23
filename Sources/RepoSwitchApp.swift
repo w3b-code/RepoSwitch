@@ -80,7 +80,7 @@ struct ContentView: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button { openSettings() } label: { Image(systemName: "gearshape") }
-                        .accessibilityLabel("Подключение GitHub").disabled(model.busy)
+                        .accessibilityLabel("Подключение GitHub").accessibilityIdentifier("settings").disabled(model.busy)
                 }
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
                     if model.busy {
@@ -659,6 +659,7 @@ struct ContentView: View {
                     }
                 }
             }
+            .accessibilityIdentifier("pickFolder")
             .disabled(model.downloadBusy)
             destinationButton("Спрашивать каждый раз", icon: "square.and.arrow.down", destination: .askEveryTime)
             if let error = model.selectionError ?? model.downloadFolderProblem {
@@ -668,7 +669,7 @@ struct ContentView: View {
             Text("Папка загрузок")
         } footer: {
             VStack(alignment: .leading, spacing: 6) {
-                Text(model.downloadDestination.label).fontWeight(.medium)
+                Text(model.downloadDestination.label).fontWeight(.medium).accessibilityIdentifier("destination")
                 if model.checkingFolder {
                     Text("Проверяем доступ к папке…")
                 } else if model.downloadBusy {
