@@ -43,7 +43,14 @@ final class FolderUITests: XCTestCase {
             NSPredicate(format: "identifier ENDSWITH[c] %@", save ? "SaveAction" : "CloseButton")
         ]
         let p = NSCompoundPredicate(orPredicateWithSubpredicates: predicates)
-        return app.buttons.matching(p).firstMatch
+        if save {
+            // The real Files navigation bar owns Save. Do not select an app
+            // control or the trailing "More" item that occupies Cancel's frame.
+            return app.navigationBars["FullDocumentManagerViewControllerNavigationBar"].buttons.matching(p).firstMatch
+        }
+        // iOS 26 exposes the host's localized Cancel as XCUIElementTypeOther,
+        // outside the remote navigation bar. Other OS versions use a Button.
+        return app.descendants(matching: .any).matching(p).firstMatch
     }
 
     @MainActor private func expectExport(_ app: XCUIApplication, save: Bool,
@@ -51,11 +58,10 @@ final class FolderUITests: XCTestCase {
         let control = exportControl(app, save: save)
         let nav = app.navigationBars["FullDocumentManagerViewControllerNavigationBar"]
         let browse = app.otherElements["Browse View (Picker)"]
-        let other = exportControl(app, save: !save)
         let ready = XCTNSPredicateExpectation(predicate: NSPredicate(
             format: "exists == true AND hittable == true AND enabled == true"), object: control)
         let result = XCTWaiter.wait(for: [ready], timeout: 35)
-        guard result == .completed, nav.exists || browse.exists || other.exists else {
+        guard result == .completed, nav.exists, browse.exists else {
             let hierarchy = app.debugDescription
             let snapshot = XCTAttachment(screenshot: app.screenshot())
             snapshot.name = save ? "Files-save-failure" : "Files-cancel-failure"
@@ -67,14 +73,46 @@ final class FolderUITests: XCTestCase {
         control.tap()
     }
 
+    @MainActor private func chooseExternalExportTarget(_ app: XCUIApplication) {
+        let nav = app.navigationBars["FullDocumentManagerViewControllerNavigationBar"]
+        let files = app.otherElements["Browse View (Picker)"]
+        XCTAssertTrue(nav.waitForExistence(timeout: 30))
+        XCTAssertTrue(files.waitForExistence(timeout: 30))
+        let up = nav.buttons["BackButton"]
+        func folderNamed(_ prefix: String) -> XCUIElement {
+            files.cells.matching(NSPredicate(format: "label BEGINSWITH[c] %@", prefix)).firstMatch
+        }
+        // The exporter starts in this app's ExportFixture. In #20 the Save
+        // button was disabled there. Explicitly browse to another app's
+        // real, writable directory, just as a user would in Files.
+        let storage = folderNamed("StorageFixture")
+        if !storage.exists {
+            tap(up)
+            let parent = XCTNSPredicateExpectation(predicate: NSPredicate(
+                format: "exists == true AND label != %@", "RepoSwitch"), object: up)
+            XCTAssertEqual(XCTWaiter.wait(for: [parent], timeout: 20), .completed, "Expected On My iPhone parent")
+            if !storage.exists { tap(up) }
+        }
+        tap(storage)
+        tap(folderNamed("AskExportTarget"))
+        let title = nav.buttons.matching(NSPredicate(format: "label BEGINSWITH[c] %@", "AskExportTarget")).firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 20), "Expected chosen external destination in Files")
+    }
+
     @MainActor private func waitForStatus(_ message: String, in app: XCUIApplication) {
         let status = app.descendants(matching: .any).matching(identifier: "transferMessage").firstMatch
         let predicate = NSPredicate(format: "label CONTAINS %@", message)
         let changed = XCTNSPredicateExpectation(predicate: predicate, object: status)
-        XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 35), .completed, "Expected transfer result: \(message)")
+        let result = XCTWaiter.wait(for: [changed], timeout: 35)
+        guard result == .completed else {
+            // A tap on an overlapping remote bar item is not a cancellation.
+            // Report the complete fixture tree instead of treating dismissal as success.
+            XCTFail("No confirmed transfer callback: \(message). Fixture hierarchy:\n\(app.debugDescription)")
+            return
+        }
     }
 
-    @MainActor func testAskForDestinationHasOnlyOneFinalCopy() {
+    @MainActor private func launchAskMode() -> XCUIApplication {
         let app = launch(["-downloadFixture"])
         tap(app.buttons["settings"])
         let ask = app.buttons["Спрашивать каждый раз"]
@@ -84,10 +122,20 @@ final class FolderUITests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [hidden], timeout: 10), .completed, "Ask mode must hide the fixed folder")
         tap(app.navigationBars["Настройки"].buttons["BackButton"])
         openRelease(app)
+        return app
+    }
+
+    @MainActor func testAskCancelProducesNoFile() {
+        let app = launchAskMode()
         tap(app.buttons["asset-13"])
         expectExport(app, save: false)
         waitForStatus("Сохранение отменено", in: app)
+    }
+
+    @MainActor func testAskSaveProducesOnlyOneExternalFile() {
+        let app = launchAskMode()
         tap(app.buttons["asset-12"])
+        chooseExternalExportTarget(app)
         expectExport(app, save: true)
         waitForStatus("Сохранено в «Файлы»", in: app)
         // The workflow checks both sandbox filesystems and the private staging

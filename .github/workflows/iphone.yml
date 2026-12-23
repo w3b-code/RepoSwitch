@@ -91,7 +91,8 @@ jobs:
           codesign --force --deep --sign - "$helper"
           xcrun simctl install "$device" "$helper"
           fixture=$(xcrun simctl get_app_container "$device" io.reposwitch.storagefixture data)
-          mkdir -p "$fixture/Documents/ExternalFolderTest"
+          mkdir -p "$fixture/Documents/ExternalFolderTest" "$fixture/Documents/AskExportTarget"
+          printf 'Explicit export fixture' > "$fixture/Documents/AskExportTarget/marker.txt"
           printf 'Folder selection fixture' > "$fixture/Documents/ExternalFolderTest/marker.txt"
           xcrun simctl launch "$device" io.reposwitch.storagefixture
           # On failure the fixture-only accessibility hierarchy is printed by
@@ -117,10 +118,14 @@ jobs:
           shared = helper / 'Documents' / 'ExternalFolderTest'
           # One final output for the explicit Files export and one later,
           # separate transfer straight to the persisted external directory.
-          assert (own/'ExportFixture/RepoSwitchSaveTest.txt').read_bytes() == b'hello'
-          assert (shared/'RepoSwitchSaveTest.txt').read_bytes() == b'hello'
-          assert list(own.rglob('RepoSwitchSaveTest*.txt')) == [own/'ExportFixture/RepoSwitchSaveTest.txt']
+          exported = helper / 'Documents' / 'AskExportTarget' / 'RepoSwitchSaveTest.txt'
+          fixed = shared / 'RepoSwitchSaveTest.txt'
+          assert exported.read_bytes() == b'hello'
+          assert fixed.read_bytes() == b'hello'
+          assert set((helper/'Documents').rglob('RepoSwitchSaveTest*.txt')) == {exported, fixed}
+          assert not list(own.rglob('RepoSwitchSaveTest*.txt')), 'unexpected persistent app copy'
           assert not list(own.rglob('RepoSwitchCancelTest*.txt'))
+          assert not list((helper/'Documents').rglob('RepoSwitchCancelTest*.txt'))
           assert not list((app/'tmp/RepoSwitch-PendingExports-v1').glob('*'))
           print('PASS: one file per save, zero on cancel, external bookmark after relaunch, no export staging left.')
           PY
