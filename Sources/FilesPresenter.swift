@@ -51,7 +51,9 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
         callback = completion
         picker.delegate = self
         fixtureEvent("presentation requested")
-        picker.isModalInPresentation = true // Cancel remains available inside Files.
+        picker.modalPresentationStyle = .pageSheet
+        picker.isModalInPresentation = false
+        picker.sheetPresentationController?.prefersGrabberVisible = true
         presentation = Task { [weak self, weak picker, weak root] in
             guard let picker else { return }
             guard let root else { self?.finish(picker, .failure(RepoError.downloadFolderAccess)); return }
@@ -72,6 +74,7 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
                         self?.presentationCompleted = true
                         self?.fixtureEvent("presentation completed")
                         picker.presentationController?.delegate = self
+                        picker.sheetPresentationController?.prefersGrabberVisible = true
                     }
                     guard self?.active === picker, self?.presentationID == id else { return }
                     picker.presentationController?.delegate = self
@@ -85,13 +88,13 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
     }
 
     func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
-        // A presentation-level dismissal proves only that this picker was
-        // presented. The document-picker delegate alone can confirm Cancel
-        // or provide the final saved URL.
+        // UIKit calls this for a user's interactive dismissal, not a
+        // programmatic dismissal. There is no transfer until a folder URL
+        // is delivered; swiping the sheet away is a safe cancellation.
         guard let picker = active,
               presentationController.presentedViewController === picker else { return }
-        adaptiveDismissed = true
         fixtureEvent("adaptive dismissal")
+        finish(picker, .failure(CocoaError(.userCancelled)))
     }
 
     private func watchDismissal(of picker: UIDocumentPickerViewController,
@@ -159,6 +162,20 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
         fixtureEvent("document cancel delegate")
         finish(controller, .failure(CocoaError(.userCancelled)))
+    }
+
+    /// Recover from a Files provider that returned to the app without its
+    /// delegate. This is an explicit user cancellation, never a guessed
+    /// success. Revoke the callback before asking UIKit to dismiss.
+    func cancelSelection() {
+        guard let picker = active else { return }
+        fixtureEvent("app cancel")
+        let host = picker.presentingViewController
+        picker.delegate = nil
+        finish(picker, .failure(CocoaError(.userCancelled)))
+        if let host, host.presentedViewController === picker, !picker.isBeingDismissed {
+            host.dismiss(animated: true)
+        }
     }
 
     private func finish(_ picker: UIDocumentPickerViewController, _ result: Result<URL, Error>) {

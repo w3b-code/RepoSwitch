@@ -71,7 +71,7 @@ struct ContentView: View {
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if let status = model.download {
-                    TransferBar(status: status, dismiss: model.dismissDownload)
+                    TransferBar(status: status, dismiss: cancelTransfer)
                 }
             }
             .navigationTitle("RepoSwitch")
@@ -115,6 +115,15 @@ struct ContentView: View {
             files.chooseFolder(forDownload: true) { [weak model] result in
                 model?.receivedDownloadFolder(id: id, result: result)
             }
+        }
+    }
+
+    private func cancelTransfer() {
+        if model.pendingFolderID != nil {
+            files.cancelSelection()
+            model.cancelFolderRequest()
+        } else {
+            model.dismissDownload()
         }
     }
 
@@ -663,6 +672,12 @@ struct ContentView: View {
                 .accessibilityLabel("Папка загрузок")
                 .accessibilityValue(model.downloadDestination.label)
                 .disabled(model.downloadBusy || files.presenting)
+                // Normally Files closes itself. Keep an escape hatch if an
+                // external provider returns to Settings without a callback.
+                if model.checkingFolder && files.presenting {
+                    Button("Отменить выбор", role: .cancel) { files.cancelSelection() }
+                        .accessibilityIdentifier("cancelFixedFolder")
+                }
             } else {
                 Text("Перед скачиванием выберите папку в «Файлах» и нажмите «Открыть». Файл сразу сохранится туда.")
                     .font(.footnote).foregroundStyle(.secondary)
@@ -866,7 +881,15 @@ private struct TransferBar: View {
                     }
                     .accessibilityLabel("Поделиться файлом")
                 }
-                if !status.phase.saving {
+                if case .choosingFolder = status.phase {
+                    Button(action: dismiss) {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Отменить выбор папки")
+                    .accessibilityIdentifier("cancelPendingFolder")
+                } else if !status.phase.saving {
                     Button(action: dismiss) {
                         Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
                             .frame(width: 44, height: 44).contentShape(Rectangle())

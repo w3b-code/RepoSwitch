@@ -27,33 +27,34 @@ final class FolderUITests: XCTestCase {
         tap(app.buttons["release-55"])
     }
 
-    /// Exercise actual Files folder selection, not the unreliable export
-    /// overlay. Cancel is semantic; if remote accessibility marks an overlay
-    /// non-hittable, tap the center of that specific element.
+    /// Cancel the actual native Files presentation using its supported sheet
+    /// dismissal gesture. The previous iOS 26 accessibility "Cancel" Other
+    /// overlapped the real navigation More button; a tap there did not
+    /// prove cancellation. Our presented page sheet exposes a grabber.
     @MainActor private func cancelDownloadPicker(_ app: XCUIApplication) {
         let nav = app.navigationBars["FullDocumentManagerViewControllerNavigationBar"]
         let browse = app.otherElements["Browse View (Picker)"]
         XCTAssertTrue(nav.waitForExistence(timeout: 90))
         XCTAssertTrue(browse.waitForExistence(timeout: 60))
-        let matcher = NSPredicate(format: "label IN %@ OR identifier IN %@",
-            ["Cancel", "Close", "Dismiss", "Отменить", "Отмена", "Закрыть"],
-            ["CancelButton", "CloseButton", "DOCNavigationBarCancelButton"])
-        let candidates = [nav.buttons.matching(matcher).firstMatch,
-                          app.otherElements.matching(matcher).firstMatch,
-                          app.buttons.matching(matcher).firstMatch]
-        for control in candidates {
-            if control.exists, !control.frame.isEmpty {
-                print("Files folder Cancel: type=\(control.elementType.rawValue), label=\(control.label), frame=\(control.frame)")
-                control.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-                return
-            }
-        }
-        print("Native folder picker navigation: \(nav.buttons.allElementsBoundByIndex.map { $0.label })")
-        let attachment = XCTAttachment(screenshot: app.screenshot())
-        attachment.name = "Folder-cancel-control"
-        attachment.lifetime = .keepAlways
-        add(attachment)
-        XCTFail("No semantic Cancel control in actual Files folder picker.")
+        let before = XCTAttachment(screenshot: app.screenshot())
+        before.name = "Folder-cancel-before-gesture"
+        before.lifetime = .keepAlways
+        add(before)
+        // The page sheet's grabber sits just above its navigation bar.
+        // Derive coordinates from the real sheet, not a remote proxy.
+        let frame = nav.frame
+        let appFrame = app.frame
+        XCTAssertGreaterThan(frame.minY - appFrame.minY, 35, "Expected dismissible Files page sheet")
+        XCTAssertLessThan(frame.minY - appFrame.minY, 250, "Expected top sheet grabber")
+        let origin = app.coordinate(withNormalizedOffset: .zero)
+        let grabber = origin.withOffset(CGVector(dx: frame.midX - appFrame.minX,
+                                                 dy: frame.minY - appFrame.minY - 9))
+        let below = origin.withOffset(CGVector(dx: frame.midX - appFrame.minX,
+                                               dy: appFrame.height * 0.75))
+        print("Dismissing native Files page sheet via grabber, navigation frame=\(frame)")
+        grabber.press(forDuration: 0.15, thenDragTo: below)
+        let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: browse)
+        XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 45), .completed, "Actual Files browser must dismiss")
     }
 
     @MainActor private func confirmDownloadFolder(_ app: XCUIApplication) {
@@ -69,11 +70,11 @@ final class FolderUITests: XCTestCase {
         open.tap()
     }
 
-    @MainActor private func chooseAskDownloadTarget(_ app: XCUIApplication) -> Bool {
+    @MainActor private func chooseExternalDownloadTarget(_ app: XCUIApplication, targetName: String) -> Bool {
         let nav = app.navigationBars["FullDocumentManagerViewControllerNavigationBar"]
         let files = app.otherElements["Browse View (Picker)"]
         guard nav.waitForExistence(timeout: 90), files.waitForExistence(timeout: 60) else {
-            XCTFail("Expected external Files export browser")
+            XCTFail("Expected external Files folder browser")
             return false
         }
         let up = nav.buttons["BackButton"]
@@ -84,8 +85,8 @@ final class FolderUITests: XCTestCase {
             files.descendants(matching: .any)
                  .matching(NSPredicate(format: "label BEGINSWITH[c] %@", prefix)).firstMatch
         }
-        let title = nav.buttons.matching(NSPredicate(format: "label BEGINSWITH[c] %@", "AskExportTarget")).firstMatch
-        let target = folderNamed("AskExportTarget")
+        let title = nav.buttons.matching(NSPredicate(format: "label BEGINSWITH[c] %@", targetName)).firstMatch
+        let target = folderNamed(targetName)
         let storage = folderNamed("StorageFixture")
         let local = files.descendants(matching: .any).matching(NSPredicate(
             format: "label IN %@ OR label BEGINSWITH[c] %@ OR label BEGINSWITH[c] %@",
@@ -98,18 +99,18 @@ final class FolderUITests: XCTestCase {
             if target.exists && target.isHittable {
                 tap(target)
                 let confirmed = title.waitForExistence(timeout: 55)
-                XCTAssertTrue(confirmed, "Expected AskExportTarget title")
+                XCTAssertTrue(confirmed, "Expected \(targetName) title")
                 return confirmed
             }
             if storage.exists && storage.isHittable {
                 tap(storage)
                 guard target.waitForExistence(timeout: 60) else {
-                    XCTFail("Expected AskExportTarget in StorageFixture")
+                    XCTFail("Expected \(targetName) in StorageFixture")
                     return false
                 }
                 tap(target)
                 let confirmed = title.waitForExistence(timeout: 55)
-                XCTAssertTrue(confirmed, "Expected AskExportTarget title")
+                XCTAssertTrue(confirmed, "Expected \(targetName) title")
                 return confirmed
             }
             if local.exists && local.isHittable {
@@ -142,7 +143,7 @@ final class FolderUITests: XCTestCase {
         }
         print("Files nav buttons: \(nav.buttons.allElementsBoundByIndex.map { $0.label })")
         print("Files cells: \(files.cells.allElementsBoundByIndex.prefix(20).map { $0.label })")
-        XCTFail("Could not reach StorageFixture/AskExportTarget; refusing to save elsewhere.")
+        XCTFail("Could not reach StorageFixture/\(targetName); refusing to save elsewhere.")
         return false
     }
 
@@ -192,9 +193,8 @@ final class FolderUITests: XCTestCase {
         tap(app.buttons["asset-13"])
         cancelDownloadPicker(app)
         waitForStatus("Скачивание отменено. Файл не загружался.", in: app)
-        // The real Cancel button was tapped, native Files disappeared, and
-        // the transfer must release the controls even if iOS omitted its
-        // dismissal delegate. CI separately requires zero output files.
+        // The actual native sheet was dismissed, and the transfer must
+        // release the controls. CI also proves zero files and zero byte fetches.
         let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == true AND enabled == true"),
                                               object: app.buttons["asset-12"])
         XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 30), .completed, "Cancellation must release download controls")
@@ -203,7 +203,7 @@ final class FolderUITests: XCTestCase {
     @MainActor func testAskSaveProducesOnlyOneExternalFile() {
         let app = launchAskMode()
         tap(app.buttons["asset-12"])
-        guard chooseAskDownloadTarget(app) else { return }
+        guard chooseExternalDownloadTarget(app, targetName: "AskExportTarget") else { return }
         confirmDownloadFolder(app)
         waitForStatus("Скачано · RepoSwitchSaveTest.txt", in: app)
         waitForStatus("AskExportTarget", in: app)
@@ -239,25 +239,11 @@ final class FolderUITests: XCTestCase {
         tap(app.buttons["В папку"])
         let choose = app.buttons["pickFolder"]
         tap(choose)
-        let nav = app.navigationBars["FullDocumentManagerViewControllerNavigationBar"]
-        let open = nav.buttons.matching(NSPredicate(format: "label IN %@", ["Open", "Открыть"])).firstMatch
-        XCTAssertTrue(open.waitForExistence(timeout: 45))
-        // From RepoSwitch/FolderTest go to RepoSwitch and then On My iPhone.
-        let up = nav.buttons["BackButton"]
-        tap(up)
-        let parentReady = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == true AND label != %@", "RepoSwitch"), object: up)
-        XCTAssertEqual(XCTWaiter.wait(for: [parentReady], timeout: 35), .completed)
-        tap(up)
-        let files = app.otherElements["Browse View (Picker)"]
-        func folderNamed(_ prefix: String) -> XCUIElement {
-            files.descendants(matching: .any)
-                .matching(NSPredicate(format: "label BEGINSWITH[c] %@", prefix)).firstMatch
-        }
-        // This is a separate file-sharing app/bundle/container. RepoSwitch
-        // cannot reach its Documents directory via the own-container shortcut.
-        tap(folderNamed("StorageFixture"))
-        tap(folderNamed("ExternalFolderTest"))
-        tap(open)
+        // Files remembers its previous location; the preceding Ask test
+        // leaves it in StorageFixture. Navigate semantically from any
+        // current folder, rather than assuming two Back taps.
+        guard chooseExternalDownloadTarget(app, targetName: "ExternalFolderTest") else { return }
+        confirmDownloadFolder(app)
         waitForValue("ExternalFolderTest", on: choose)
         app.terminate()
         app.launch()
