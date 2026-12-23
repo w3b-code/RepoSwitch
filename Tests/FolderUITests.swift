@@ -27,6 +27,46 @@ final class FolderUITests: XCTestCase {
         tap(app.buttons["release-55"])
     }
 
+    // The Files exporter may be compact or expanded. Match semantic actions,
+    // including the icon-only Close control; never tap a coordinate or the
+    // app's own cancel button. Today's fixture contains no account or user data.
+    @MainActor private func exportControl(_ app: XCUIApplication, save: Bool) -> XCUIElement {
+        let labels = save ? ["Save", "Сохранить"] :
+            ["Cancel", "Close", "Dismiss", "Отменить", "Отмена", "Закрыть"]
+        let ids = save ? ["Save", "SaveButton", "DOCSaveButton", "DoneButton"] :
+            ["Cancel", "Close", "CancelButton", "CloseButton", "DOCNavigationBarCancelButton"]
+        let ending = save ? "SaveButton" : "CancelButton"
+        let predicates = [
+            NSPredicate(format: "label IN %@ OR identifier IN %@ OR identifier ENDSWITH[c] %@", labels, ids, ending),
+            NSPredicate(format: "label BEGINSWITH[c] %@", save ? "Save file" : "Cancel "),
+            NSPredicate(format: "label BEGINSWITH[c] %@", save ? "Сохранить файл" : "Закрыть "),
+            NSPredicate(format: "identifier ENDSWITH[c] %@", save ? "SaveAction" : "CloseButton")
+        ]
+        let p = NSCompoundPredicate(orPredicateWithSubpredicates: predicates)
+        return app.buttons.matching(p).firstMatch
+    }
+
+    @MainActor private func expectExport(_ app: XCUIApplication, save: Bool,
+                                        file: StaticString = #filePath, line: UInt = #line) {
+        let control = exportControl(app, save: save)
+        let nav = app.navigationBars["FullDocumentManagerViewControllerNavigationBar"]
+        let browse = app.otherElements["Browse View (Picker)"]
+        let other = exportControl(app, save: !save)
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate(
+            format: "exists == true AND hittable == true AND enabled == true"), object: control)
+        let result = XCTWaiter.wait(for: [ready], timeout: 35)
+        guard result == .completed, nav.exists || browse.exists || other.exists else {
+            let hierarchy = app.debugDescription
+            let snapshot = XCTAttachment(screenshot: app.screenshot())
+            snapshot.name = save ? "Files-save-failure" : "Files-cancel-failure"
+            snapshot.lifetime = .keepAlways
+            add(snapshot)
+            XCTFail("Files \(save ? "Save" : "Cancel") control unavailable. Native navigation=\(nav.exists), Files browser=\(browse.exists). Fixture hierarchy:\n\(hierarchy)", file: file, line: line)
+            return
+        }
+        control.tap()
+    }
+
     @MainActor private func waitForStatus(_ message: String, in app: XCUIApplication) {
         let status = app.descendants(matching: .any).matching(identifier: "transferMessage").firstMatch
         let predicate = NSPredicate(format: "label CONTAINS %@", message)
@@ -35,15 +75,20 @@ final class FolderUITests: XCTestCase {
     }
 
     @MainActor func testAskForDestinationHasOnlyOneFinalCopy() {
-        let app = launch(["-downloadFixture", "-askFixture"])
+        let app = launch(["-downloadFixture"])
+        tap(app.buttons["settings"])
+        let ask = app.buttons["Спрашивать каждый раз"]
+        tap(ask)
+        let hidden = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"),
+                                              object: app.buttons["pickFolder"])
+        XCTAssertEqual(XCTWaiter.wait(for: [hidden], timeout: 10), .completed, "Ask mode must hide the fixed folder")
+        tap(app.navigationBars["Настройки"].buttons["BackButton"])
         openRelease(app)
         tap(app.buttons["asset-13"])
-        let cancel = app.buttons.matching(NSPredicate(format: "label IN %@", ["Cancel", "Отменить", "Отмена"])).firstMatch
-        tap(cancel)
+        expectExport(app, save: false)
         waitForStatus("Сохранение отменено", in: app)
         tap(app.buttons["asset-12"])
-        let save = app.buttons.matching(NSPredicate(format: "label IN %@", ["Save", "Сохранить"])).firstMatch
-        tap(save)
+        expectExport(app, save: true)
         waitForStatus("Сохранено в «Файлы»", in: app)
         // The workflow checks both sandbox filesystems and the private staging
         // directory after this real Files cancel/save (not a synthetic callback).

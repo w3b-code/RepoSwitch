@@ -94,7 +94,20 @@ jobs:
           mkdir -p "$fixture/Documents/ExternalFolderTest"
           printf 'Folder selection fixture' > "$fixture/Documents/ExternalFolderTest/marker.txt"
           xcrun simctl launch "$device" io.reposwitch.storagefixture
-          xcodebuild "${args[@]}" test-without-building
+          # On failure the fixture-only accessibility hierarchy is printed by
+          # XCTest. Report only known synthetic filenames, not user data.
+          if ! xcodebuild "${args[@]}" test-without-building; then
+            app=$(xcrun simctl get_app_container "$device" io.reposwitch.mobile data || true)
+            if [ -n "$app" ]; then
+              for name in RepoSwitchSaveTest.txt RepoSwitchCancelTest.txt; do
+                printf 'Fixture %s, final files in app Documents: ' "$name"
+                find "$app/Documents" -name "$name" -type f | wc -l
+                printf 'Fixture %s, remaining app-owned staging: ' "$name"
+                find "$app/tmp/RepoSwitch-PendingExports-v1" -name "$name" -type f 2>/dev/null | wc -l || true
+              done
+            fi
+            exit 65
+          fi
           app=$(xcrun simctl get_app_container "$device" io.reposwitch.mobile data)
           python3 - "$app" "$fixture" <<'PY'
           from pathlib import Path
