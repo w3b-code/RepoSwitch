@@ -5,12 +5,16 @@ import UIKit
 /// Retained by the root view. UIKit holds its document picker delegate weakly
 /// and may send the result after the picker is no longer on screen.
 @MainActor
-final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate {
+final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
     @Published private(set) var presenting = false
     weak var anchor: UIView?
     private var active: UIDocumentPickerViewController?
     private var callback: ((Result<URL, Error>) -> Void)?
     private var presentation: Task<Void, Never>?
+    private var dismissalWatch: Task<Void, Never>?
+    private var presentationID: UUID?
+    private var presentationCompleted = false
+    private var adaptiveDismissed = false
 
     func chooseFolder(completion: @escaping (Result<URL, Error>) -> Void) {
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
@@ -54,6 +58,10 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
             completion(.failure(RepoError.downloadFolderAccess))
             return
         }
+        let id = UUID()
+        presentationID = id
+        presentationCompleted = false
+        adaptiveDismissed = false
         active = picker
         presenting = true
         callback = completion
@@ -72,14 +80,68 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
                 if host.presentedViewController == nil, !host.isBeingPresented, !host.isBeingDismissed,
                    host.transitionCoordinator == nil, host.viewIfLoaded?.window != nil {
                     host.view.endEditing(true)
-                    host.present(picker, animated: true)
+                    let scene = host.viewIfLoaded?.window?.windowScene
+                    picker.presentationController?.delegate = self
+                    host.present(picker, animated: true) { [weak self, weak picker] in
+                        guard let picker, self?.active === picker, self?.presentationID == id else { return }
+                        self?.presentationCompleted = true
+                        picker.presentationController?.delegate = self
+                    }
+                    guard self?.active === picker, self?.presentationID == id else { return }
+                    picker.presentationController?.delegate = self
+                    self?.watchDismissal(of: picker, host: host, scene: scene, id: id)
                     return
                 }
                 do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
             }
             self?.finish(picker, .failure(RepoError.downloadFolderAccess))
-            // Keep the delegate and completion alive until UIKit actually
-            // reports selection or cancellation. No dismissal timer.
+        }
+    }
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        // A presentation-level dismissal proves only that this picker was
+        // presented. The document-picker delegate alone can confirm Cancel
+        // or provide the final saved URL.
+        guard let picker = active,
+              presentationController.presentedViewController === picker else { return }
+        adaptiveDismissed = true
+    }
+
+    private func watchDismissal(of picker: UIDocumentPickerViewController,
+                                host: UIViewController, scene: UIWindowScene?, id: UUID) {
+        dismissalWatch?.cancel()
+        dismissalWatch = Task { [weak self, weak picker, weak host, weak scene] in
+            var monitor = FilesDismissalMonitor()
+            while !Task.isCancelled {
+                guard let picker, self?.active === picker, self?.presentationID == id else { return }
+                // During backgrounding and while Files animates away, a view
+                // can temporarily disappear. Inspect the presentation
+                // relationships as well as the window, not visibility alone.
+                let attached = picker.presentingViewController != nil
+                    || host?.presentedViewController === picker
+                    || picker.viewIfLoaded?.window != nil
+                let transitioning = picker.isBeingPresented || picker.isBeingDismissed
+                    || picker.transitionCoordinator != nil
+                let foreground = scene.map { $0.activationState == .foregroundActive }
+                    ?? (UIApplication.shared.applicationState == .active)
+                let decision = monitor.observe(attached: attached,
+                    presentationCompleted: self?.presentationCompleted == true,
+                    adaptiveDismissed: self?.adaptiveDismissed == true,
+                    transitioning: transitioning, foreground: foreground)
+                switch decision {
+                case .wait: break
+                case .unconfirmed:
+                    // The view was actually dismissed, but no delegate
+                    // confirmed the operation. Do not invent a successful
+                    // export or claim that the user's destination is empty.
+                    self?.finish(picker, .failure(FilesPickerFailure.dismissedWithoutResult))
+                    return
+                case .presentationFailed:
+                    self?.finish(picker, .failure(RepoError.downloadFolderAccess))
+                    return
+                }
+                do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return }
+            }
         }
     }
 
@@ -103,6 +165,11 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
         guard active === picker else { return }
         presentation?.cancel()
         presentation = nil
+        dismissalWatch?.cancel()
+        dismissalWatch = nil
+        presentationID = nil
+        presentationCompleted = false
+        adaptiveDismissed = false
         let completion = callback
         callback = nil
         active = nil
