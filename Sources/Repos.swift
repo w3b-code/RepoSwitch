@@ -42,6 +42,7 @@ struct DownloadStatus {
     var message: String
     var phase: Phase = .loading
     var progress: DownloadProgress?
+    var requestExport = false
 }
 
 @MainActor
@@ -370,7 +371,18 @@ final class Repos: ObservableObject {
         }
     }
 
-    func selectDownloadFolder(_ result: Result<URL, Error>) async {
+    // Called synchronously by the document picker delegate. Acquire the grant
+    // before returning to UIKit and hold it through the background work.
+    func receivedFolder(_ result: Result<URL, Error>) {
+        let url = try? result.get()
+        let granted = url?.startAccessingSecurityScopedResource() == true
+        Task {
+            defer { if granted { url?.stopAccessingSecurityScopedResource() } }
+            await selectDownloadFolder(result, pickerGrant: granted)
+        }
+    }
+
+    func selectDownloadFolder(_ result: Result<URL, Error>, pickerGrant: Bool = false) async {
         guard !downloadBusy else { return }
         selectionError = nil
         let url: URL
@@ -378,7 +390,7 @@ final class Repos: ObservableObject {
             url = try result.get()
         } catch {
             if (error as? CocoaError)?.code != .userCancelled {
-                selectionError = "Не удалось открыть папку в «Файлах». Попробуйте выбрать её ещё раз."
+                selectionError = "«Файлы» не вернули папку. Выберите «Спрашивать каждый раз», чтобы сохранить файл через кнопку «Сохранить»."
             }
             return
         }
@@ -390,22 +402,38 @@ final class Repos: ObservableObject {
             // File providers can block while resolving bookmarks. Keep their
             // work off the UI thread, after Files has dismissed its picker.
             let choice = try await Task.detached(priority: .userInitiated) {
-                try DownloadDestination.selecting(url, documents: documents)
+                try DownloadDestination.selecting(url, documents: documents, pickerGrant: pickerGrant)
             }.value
-            defaults.set(try choice.encoded(), forKey: Self.folderKey)
-            downloadDestination = choice
-            downloadFolderProblem = nil
+            try storeDestination(choice)
         } catch {
             selectionError = "Нет доступа к этой папке для записи. Выберите другую папку или создайте подпапку в «Загрузках». Текущая настройка сохранена."
         }
     }
 
-    func resetDownloadFolder() {
-        guard !downloadBusy else { return }
-        defaults.removeObject(forKey: Self.folderKey)
-        downloadDestination = .appFolder
+    private func storeDestination(_ choice: DownloadDestination) throws {
+        defaults.set(try choice.encoded(), forKey: Self.folderKey)
+        downloadDestination = choice
         downloadFolderProblem = nil
         selectionError = nil
+    }
+
+    func useBuiltInDestination(_ choice: DownloadDestination) {
+        guard !downloadBusy, [.appFolder, .appRoot, .askEveryTime].contains(choice) else { return }
+        do { try storeDestination(choice) }
+        catch { selectionError = "Не удалось сохранить настройку." }
+    }
+
+    func finishExport(id: UUID, result: Result<URL, Error>) {
+        guard download?.id == id, case .finished(let file)? = download?.phase, let file else { return }
+        download?.requestExport = false
+        switch result {
+        case .success(let target):
+            download?.message = "Копия сохранена · " + target.lastPathComponent
+        case .failure(let error):
+            let cancelled = (error as? CocoaError)?.code == .userCancelled
+            let reason = cancelled ? "Сохранение копии отменено." : "Не удалось подтвердить сохранение копии."
+            download?.message = reason + " Файл остался в RepoSwitch · " + file.lastPathComponent
+        }
     }
 
     func dismissDownload() {
@@ -469,8 +497,9 @@ final class Repos: ObservableObject {
                 } else { throw RepoError.downloadInvalid }
 
                 let destination = downloadDestination
+                let documents = self.documents
                 download?.message = "Подготовка · \(file.name)"
-                try await Task.detached(priority: .utility) { try destination.validate() }.value
+                try await Task.detached(priority: .utility) { try destination.validate(documents: documents) }.value
                 guard download?.id == status.id else { return }
                 downloadFolderProblem = nil
                 download?.message = file.name
@@ -497,6 +526,7 @@ final class Repos: ObservableObject {
                 guard download?.id == status.id else { return }
                 download?.message = "Скачано · \(saved.url.lastPathComponent)\n\(saved.label)"
                 download?.phase = .finished(saved.inAppFolder ? saved.url : nil)
+                download?.requestExport = destination == .askEveryTime
             } catch {
                 guard download?.id == status.id else { return }
                 download?.progress = nil

@@ -28,7 +28,7 @@ struct ContentView: View {
     @State private var formError: String?
     @State private var unlockingRepo: SavedRepo?
     @State private var unlockConfirmation = false
-    @State private var choosingDownloadFolder = false
+    @StateObject private var files = FilesPresenter()
 
     var body: some View {
         NavigationStack {
@@ -71,7 +71,9 @@ struct ContentView: View {
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if let status = model.download {
-                    TransferBar(status: status, dismiss: model.dismissDownload)
+                    TransferBar(status: status, dismiss: model.dismissDownload) {
+                        exportCopy(status)
+                    }
                 }
             }
             .navigationTitle("RepoSwitch")
@@ -99,7 +101,7 @@ struct ContentView: View {
             }
             .navigationDestination(isPresented: $settings) { settingsView }
             .onChange(of: settings) { visible in
-                if !visible { draftToken = ""; choosingDownloadFolder = false }
+                if !visible { draftToken = "" }
             }
             .sheet(item: $model.downloadChoice) { choice in downloadSheet(choice) }
             .confirmationDialog("Снять замок?", isPresented: $unlockConfirmation, titleVisibility: .visible, presenting: unlockingRepo) { repo in
@@ -108,6 +110,17 @@ struct ContentView: View {
             } message: { repo in
                 Text("После этого видимость \(repo.name) снова можно будет изменить одним нажатием.")
             }
+        }
+        .background(FilesAnchor(presenter: files))
+        .onChange(of: model.download?.requestExport) { requested in
+            if requested == true, let status = model.download { exportCopy(status) }
+        }
+    }
+
+    private func exportCopy(_ status: DownloadStatus) {
+        guard case .finished(let file) = status.phase, let file else { return }
+        files.export(file) { [weak model] result in
+            model?.finishExport(id: status.id, result: result)
         }
     }
 
@@ -615,33 +628,39 @@ struct ContentView: View {
         }
     }
 
-    private var folderSettings: some View {
-        Section {
-            Button {
-                model.resetDownloadFolder()
-            } label: {
-                HStack {
-                    Label("RepoSwitch → Downloads", systemImage: "folder")
-                    Spacer()
-                    if model.downloadDestination == .appFolder {
-                        Image(systemName: "checkmark").accessibilityLabel("Выбрано")
-                    }
+    private func destinationButton(_ title: String, icon: String, destination: DownloadDestination) -> some View {
+        Button {
+            model.useBuiltInDestination(destination)
+        } label: {
+            HStack {
+                Label(title, systemImage: icon)
+                Spacer()
+                if model.downloadDestination == destination {
+                    Image(systemName: "checkmark").accessibilityLabel("Выбрано")
                 }
             }
-            .disabled(model.downloadBusy)
+        }
+        .disabled(model.downloadBusy)
+    }
+
+    private var folderSettings: some View {
+        Section {
+            destinationButton("RepoSwitch → Downloads", icon: "folder", destination: .appFolder)
+            destinationButton("Папка RepoSwitch", icon: "iphone", destination: .appRoot)
             Button {
-                choosingDownloadFolder = true
+                files.chooseFolder(completion: model.receivedFolder)
             } label: {
                 HStack {
                     Label("Выбрать папку в «Файлах»", systemImage: "folder.badge.plus")
                     Spacer()
                     if model.checkingFolder { ProgressView() }
-                    else if model.downloadDestination != .appFolder {
+                    else if model.downloadDestination.isShared || isLocalSubfolder {
                         Image(systemName: "checkmark").accessibilityLabel("Выбрано")
                     }
                 }
             }
             .disabled(model.downloadBusy)
+            destinationButton("Спрашивать каждый раз", icon: "square.and.arrow.down", destination: .askEveryTime)
             if let error = model.selectionError ?? model.downloadFolderProblem {
                 Text(error).font(.footnote).foregroundStyle(.red)
             }
@@ -654,11 +673,18 @@ struct ContentView: View {
                     Text("Проверяем доступ к папке…")
                 } else if model.downloadBusy {
                     Text("Папку можно сменить после завершения загрузки.")
+                } else if model.downloadDestination == .askEveryTime {
+                    Text("После скачивания выберите «Загрузки» и нажмите «Сохранить». Оригинал останется в RepoSwitch → Downloads.")
                 } else {
-                    Text("Для общей папки зайдите в «Загрузки» и нажмите «Открыть». Выбор применяется сразу.")
+                    Text("Чтобы выбрать «Загрузки», зайдите в папку и нажмите «Открыть». Если кнопка не работает, выберите «Спрашивать каждый раз».")
                 }
             }
         }
+    }
+
+    private var isLocalSubfolder: Bool {
+        if case .local = model.downloadDestination { return true }
+        return false
     }
 
     private var settingsView: some View {
@@ -686,9 +712,6 @@ struct ContentView: View {
         }
         .navigationTitle("Настройки")
         .navigationBarTitleDisplayMode(.inline)
-        .fileImporter(isPresented: $choosingDownloadFolder, allowedContentTypes: [.folder]) { result in
-            Task { await model.selectDownloadFolder(result) }
-        }
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 Button("Сохранить") {
@@ -813,6 +836,7 @@ private struct ActionRunRow: View {
 private struct TransferBar: View {
     let status: DownloadStatus
     let dismiss: () -> Void
+    let exportCopy: () -> Void
 
     var body: some View {
         VStack(spacing: 0) {
@@ -866,6 +890,15 @@ private struct TransferBar: View {
                 }
             }
             .padding(.leading, 16).padding(.trailing, 6).padding(.vertical, 10)
+            if case .finished(.some) = status.phase {
+                Button(action: exportCopy) {
+                    Label("Сохранить копию в «Файлы»", systemImage: "folder")
+                        .font(.subheadline.weight(.medium))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .padding(.horizontal, 12).padding(.bottom, 4)
+            }
         }
         .background(.regularMaterial)
     }

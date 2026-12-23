@@ -267,9 +267,33 @@ struct Tests {
         await model.selectDownloadFolder(.success(root.appendingPathComponent("Downloads", isDirectory: true)))
         precondition(model.downloadDestination == .appFolder && model.selectionError == nil)
         await model.selectDownloadFolder(.success(root))
-        model.resetDownloadFolder()
+        model.useBuiltInDestination(.appFolder)
         precondition(model.downloadDestination == .appFolder && !model.checkingFolder)
         print("PASS: application folder, default Downloads, cancellation, failure preserves selection and reset.")
+        let local = root.appendingPathComponent("Builds/Current", isDirectory: true)
+        try FileManager.default.createDirectory(at: local, withIntermediateDirectories: true)
+        await model.selectDownloadFolder(.success(local))
+        precondition(model.downloadDestination == .local(["Builds", "Current"]))
+        let previous = model.downloadDestination
+        let restored = try DownloadDestination.restore(previous.encoded())
+        precondition(restored == previous)
+        let localTemp = root.appendingPathComponent("test.tmp")
+        try Data([1]).write(to: localTemp)
+        let savedLocal = try previous.save(temporary: localTemp, name: "test.zip",
+                                           appDirectory: root.appendingPathComponent("Downloads"))
+        precondition(savedLocal.inAppFolder && FileManager.default.fileExists(atPath: local.appendingPathComponent("test.zip").path))
+        let invalid = try JSONEncoder().encode(["..", "outside"])
+        precondition(DownloadDestination.restore(invalid) == .invalidBookmark)
+        try FileManager.default.removeItem(at: local)
+        try FileManager.default.createSymbolicLink(at: local, withDestinationURL: root.deletingLastPathComponent())
+        do {
+            try previous.validate(documents: root)
+            throw TestFailure.expectedFailure
+        } catch RepoError.downloadFolderAccess { }
+        try FileManager.default.removeItem(at: local)
+        model.useBuiltInDestination(.askEveryTime)
+        let exportModel = Repos(api: api, defaults: defaults, readToken: { token }, documents: root)
+        precondition(exportModel.downloadDestination == .askEveryTime)
         await tape.configure("inline")
         await model.refreshReleases(repo)
         let key = ReleaseKey(repositoryID: repo.id, releaseID: 55)
@@ -284,8 +308,18 @@ struct Tests {
         let bytes = try Data(contentsOf: saved)
         precondition(bytes == Data("asset".utf8) && saved.lastPathComponent == "app.ipa")
         precondition(!model.downloadBusy && model.download?.message.contains("Downloads") == true)
+        guard let id = model.download?.id else { throw TestFailure.expectedFailure }
+        precondition(model.download?.requestExport == true)
+        model.finishExport(id: UUID(), result: .failure(CocoaError(.userCancelled)))
+        precondition(model.download?.requestExport == true)
+        model.finishExport(id: id, result: .failure(CocoaError(.userCancelled)))
+        precondition(model.download?.requestExport == false && FileManager.default.fileExists(atPath: saved.path))
+        model.finishExport(id: id, result: .success(saved))
+        precondition(model.download?.message.contains("Копия сохранена") == true)
+        model.useBuiltInDestination(.appFolder)
         model.dismissDownload()
         precondition(model.download == nil)
+        print("PASS: local subdirectory save, symlink rejection, persistent export mode, dismissal keeps original, late results ignored.")
         await tape.configure("normal")
         await model.refreshReleases(repo, force: true)
         precondition(model.releaseFiles[key] == nil)
@@ -627,6 +661,13 @@ struct Tests {
         }
         let selection = try DownloadDestination.selecting(folder, documents: destination, access: picker)
         precondition(selection == chosen && started == 2 && stopped == 2)
+        started = 0
+        stopped = 0
+        precondition(picker.begin(folder))
+        let held = try DownloadDestination.selecting(folder, documents: destination, access: picker, pickerGrant: true)
+        precondition(held == chosen && started == 2 && stopped == 1)
+        picker.end(folder)
+        precondition(stopped == started)
         let restoredSelection = try DownloadDestination.restore(selection.encoded())
         precondition(restoredSelection == chosen)
         picker.resolve = { _ in (folder, true) }
