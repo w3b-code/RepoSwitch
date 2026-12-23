@@ -204,6 +204,64 @@ private actor DownloadTape {
 
 @main
 struct Tests {
+    #if canImport(Darwin)
+    @MainActor
+    private static func checkTransferUI(_ api: GitHub, _ tape: DownloadTape, _ repo: SavedRepo,
+                                        _ token: String, _ root: URL) async throws {
+        let suite = "RepoSwitch.test." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = Repos(api: api, defaults: defaults, readToken: { token }, documents: root)
+        model.entries = [repo]
+        await tape.configure("inline")
+        await model.refreshReleases(repo)
+        let key = ReleaseKey(repositoryID: repo.id, releaseID: 55)
+        guard let release = model.releases[repo.id]?.releases.last,
+              let file = model.releaseFiles[key]?.first else { throw TestFailure.expectedFailure }
+        model.downloadReleaseAsset(file, repo: repo, release: release)
+        precondition(model.isDownloading(repo, .asset(file.id)))
+        model.prepareDownloads(repo: repo, runID: 99)
+        precondition(model.isDownloading(repo, .asset(file.id)) && model.downloadChoice == nil)
+        await model.waitForDownload()
+        guard case .finished(let saved)? = model.download?.phase, let saved else { throw TestFailure.expectedFailure }
+        let bytes = try Data(contentsOf: saved)
+        precondition(bytes == Data("asset".utf8) && saved.lastPathComponent == "app.ipa")
+        precondition(!model.downloadBusy && model.download?.message.contains("Downloads") == true)
+        model.dismissDownload()
+        precondition(model.download == nil)
+        await tape.configure("normal")
+        await model.refreshReleases(repo, force: true)
+        precondition(model.releaseFiles[key] == nil)
+        await model.refreshReleaseFiles(repo, release: release)
+        precondition(model.releaseFiles[key]?.count == 2)
+        model.prepareDownloads(repo: repo, runID: 99)
+        await model.waitForDownload()
+        guard let choice = model.downloadChoice else { throw TestFailure.expectedFailure }
+        precondition(model.downloadBusy && choice.assets.count == 2)
+        model.chooseDownload(choice.assets[1], from: choice)
+        precondition(model.downloadChoice == nil && model.isDownloading(repo, .run(99)))
+        await model.waitForDownload()
+        guard case .finished(let archive)? = model.download?.phase else { throw TestFailure.expectedFailure }
+        precondition(archive?.lastPathComponent == "Second.zip")
+        await tape.configure("always415")
+        model.prepareDownloads(repo: repo, runID: 99)
+        await model.waitForDownload()
+        guard let nextChoice = model.downloadChoice else { throw TestFailure.expectedFailure }
+        model.chooseDownload(nextChoice.assets[0], from: nextChoice)
+        await model.waitForDownload()
+        guard case .failed? = model.download?.phase else { throw TestFailure.expectedFailure }
+        precondition(model.download?.message.contains("415") == true && !model.downloadBusy)
+        model.prepareDownloads(repo: repo, runID: 99)
+        model.dismissDownload()
+        await Task.yield()
+        precondition(model.download == nil && model.downloadChoice == nil && !model.downloadBusy)
+        await tape.configure("releaseForbidden")
+        await model.refreshReleases(repo, force: true)
+        precondition(model.releaseFiles[key] == nil && model.releases[repo.id] == nil)
+        print("PASS: file tap, busy state, save path, refreshed files, artifact selection, HTTP 415 feedback, cancellation and access revocation.")
+    }
+    #endif
+
     static func main() async throws {
         let token = "github_pat_mock_only_" + String(repeating: "A", count: 40)
         let repo = SavedRepo(id: 7, name: "example/demo")
@@ -470,6 +528,7 @@ struct Tests {
         precondition(remainingFiles == ["Downloads"])
         print("PASS: inline assets, unavailable badge, bounded Actions 415 recovery, no metadata retry on Releases, rate limit, ZIP end record and temporary file cleanup.")
         #if canImport(Darwin)
+        try await checkTransferUI(downloader, downloads, repo, token, temporaryRoot.appendingPathComponent("TransferTest"))
         // Saved folder is a bookmark, not a path string, and corrupted data
         // does not silently revert to the app's Downloads directory.
         let folder = temporaryRoot.appendingPathComponent("SharedDownloads")

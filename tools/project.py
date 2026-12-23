@@ -26,7 +26,7 @@ for group, kind, members in [('sources', 'Sources', ['build:' + p for p in files
     add(group, f'isa = PBX{kind}BuildPhase; buildActionMask = 2147483647; files = {refs(members) if members else "()"}; runOnlyForDeploymentPostprocessing = 0;')
 for flavor in ('project', 'target'):
     for config in ('Debug', 'Release'):
-        settings = 'SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 16.0; SWIFT_VERSION = 5.0;'
+        settings = 'ALWAYS_SEARCH_USER_PATHS = NO; SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 16.0; SWIFT_VERSION = 5.0;'
         if flavor == 'target':
             settings += ' ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_CFBundleDisplayName = RepoSwitch; INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools"; INFOPLIST_KEY_UILaunchScreen_Generation = YES; INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES; PRODUCT_NAME = RepoSwitch; PRODUCT_BUNDLE_IDENTIFIER = "io.reposwitch.mobile"; TARGETED_DEVICE_FAMILY = 1; MARKETING_VERSION = 1.3.1; CURRENT_PROJECT_VERSION = 7; INFOPLIST_FILE = Info.plist;'
         if config == 'Debug':

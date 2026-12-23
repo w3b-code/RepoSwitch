@@ -3,6 +3,9 @@ on:
   push:
     branches: [main, feature/actions-history, "fix/**"]
   workflow_dispatch:
+concurrency:
+  group: iphone-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -27,7 +30,7 @@ jobs:
           persist-credentials: false
       - name: Test GitHub transport and Files integration
         run: |
-          swiftc -swift-version 5 -parse-as-library Sources/GitHub.swift Sources/DownloadFolder.swift Tests/Smoke.swift -o "$RUNNER_TEMP/repo-tests"
+          swiftc -swift-version 5 -parse-as-library Sources/GitHub.swift Sources/DownloadFolder.swift Sources/Repos.swift Sources/Vault.swift Tests/Smoke.swift -o "$RUNNER_TEMP/repo-tests"
           "$RUNNER_TEMP/repo-tests"
       - name: Check generated Xcode project
         run: |
