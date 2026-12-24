@@ -12,11 +12,12 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
     private var callback: ((Result<URL, Error>) -> Void)?
     private var presentation: Task<Void, Never>?
     private var dismissalWatch: Task<Void, Never>?
+    private var diagnosticTimeout: Task<Void, Never>?
     private var presentationID: UUID?
     private var presentationCompleted = false
     private var adaptiveDismissed = false
 
-    func chooseFolder(forDownload: Bool = false, completion: @escaping (Result<URL, Error>) -> Void) {
+    func chooseFolder(forDownload: Bool = false, diagnostic: Bool = false, completion: @escaping (Result<URL, Error>) -> Void) {
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
         picker.allowsMultipleSelection = false
         #if targetEnvironment(simulator)
@@ -31,11 +32,20 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
         }
         #endif
         fixtureEvent(forDownload ? "one-shot folder picker" : "fixed folder picker")
-        present(picker, completion: completion)
+        present(picker, diagnostic: diagnostic, completion: completion)
+    }
+
+    /// A synthetic file only: exercise the native Save control independently
+    /// of GitHub transport and the folder-before-download production flow.
+    func exportDiagnostic(_ file: URL, completion: @escaping (Result<URL, Error>) -> Void) {
+        let picker = UIDocumentPickerViewController(forExporting: [file], asCopy: true)
+        picker.allowsMultipleSelection = false
+        fixtureEvent("diagnostic export picker")
+        present(picker, diagnostic: true, completion: completion)
     }
 
     private func present(_ picker: UIDocumentPickerViewController,
-                         completion: @escaping (Result<URL, Error>) -> Void) {
+                         diagnostic: Bool, completion: @escaping (Result<URL, Error>) -> Void) {
         // Never discard an earlier callback: before presentation and during
         // Files dismissal a valid picker also has no presenting controller.
         guard active == nil, let root = anchor?.window?.rootViewController else {
@@ -79,11 +89,28 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
                     guard self?.active === picker, self?.presentationID == id else { return }
                     picker.presentationController?.delegate = self
                     self?.watchDismissal(of: picker, host: host, scene: scene, id: id)
+                    if diagnostic { self?.watchDiagnosticTimeout(picker, id: id) }
                     return
                 }
                 do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
             }
             self?.finish(picker, .failure(RepoError.downloadFolderAccess))
+        }
+    }
+
+    // The test window has a bounded wait, unlike ordinary folder selection.
+    // Timeouts are not success and cannot restart an earlier operation.
+    private func watchDiagnosticTimeout(_ picker: UIDocumentPickerViewController, id: UUID) {
+        diagnosticTimeout?.cancel()
+        diagnosticTimeout = Task { [weak self, weak picker] in
+            do { try await Task.sleep(nanoseconds: 240_000_000_000) } catch { return }
+            guard let self, let picker, self.active === picker, self.presentationID == id else { return }
+            let host = picker.presentingViewController
+            picker.delegate = nil
+            self.finish(picker, .failure(FilesPickerFailure.diagnosticTimeout))
+            if let host, host.presentedViewController === picker, !picker.isBeingDismissed {
+                host.dismiss(animated: true)
+            }
         }
     }
 
@@ -191,6 +218,8 @@ final class FilesPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate
         presentation = nil
         dismissalWatch?.cancel()
         dismissalWatch = nil
+        diagnosticTimeout?.cancel()
+        diagnosticTimeout = nil
         presentationID = nil
         presentationCompleted = false
         adaptiveDismissed = false

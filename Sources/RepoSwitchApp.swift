@@ -29,6 +29,9 @@ struct ContentView: View {
     @State private var unlockingRepo: SavedRepo?
     @State private var unlockConfirmation = false
     @StateObject private var files = FilesPresenter()
+    @State private var probeExpanded = false
+    @State private var probeBusy = false
+    @State private var probeStatus = ""
 
     var body: some View {
         NavigationStack {
@@ -646,7 +649,7 @@ struct ContentView: View {
                 Text("Спрашивать каждый раз").tag(true)
             }
             .pickerStyle(.segmented)
-            .disabled(model.downloadBusy || files.presenting)
+            .disabled(model.downloadBusy || files.presenting || probeBusy)
             if model.downloadDestination != .askEveryTime {
                 Button {
                     guard let id = model.beginFixedFolderSelection() else { return }
@@ -671,7 +674,7 @@ struct ContentView: View {
                 .accessibilityIdentifier("pickFolder")
                 .accessibilityLabel("Папка загрузок")
                 .accessibilityValue(model.downloadDestination.label)
-                .disabled(model.downloadBusy || files.presenting)
+                .disabled(model.downloadBusy || files.presenting || probeBusy)
                 // Normally Files closes itself. Keep an escape hatch if an
                 // external provider returns to Settings without a callback.
                 if model.checkingFolder && files.presenting {
@@ -682,15 +685,145 @@ struct ContentView: View {
                 Text("Перед скачиванием выберите папку в «Файлах» и нажмите «Открыть». Файл сразу сохранится туда.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
+            if model.downloadDestination != .appFolder {
+                Button("Использовать «Загрузки RepoSwitch»") {
+                    model.useBuiltInDestination(.appFolder)
+                }
+                .accessibilityIdentifier("localDownloadsFallback")
+                .disabled(model.downloadBusy || files.presenting || probeBusy)
+            } else {
+                Text("Файлы → На iPhone → RepoSwitch → Downloads. Не требует системного выбора папки.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
             if let error = model.selectionError ?? model.downloadFolderProblem {
                 Text(error).font(.footnote).foregroundStyle(.red)
             }
         }
     }
 
+    private func runFilesProbe(export: Bool) {
+        guard !probeBusy, !model.downloadBusy, !files.presenting else { return }
+        let title = export ? "Сохранить" : "Открыть"
+        var filename = "RepoSwitch-\(export ? "Save" : "Open")-\(UUID().uuidString.prefix(8)).txt"
+        #if targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("-downloadFixture") {
+            filename = export ? "RepoSwitchNativeSaveProbe.txt" : "RepoSwitchNativeOpenProbe.txt"
+        }
+        #endif
+        let probe: FilesDiagnosticProbe
+        do { probe = try FilesDiagnosticProbe(filename: filename) }
+        catch {
+            probeStatus = "\(title): не удалось создать локальный тестовый файл."
+            return
+        }
+        probeBusy = true
+        probeStatus = "\(title): ожидается результат системного окна (до 4 мин)."
+        let completion: (Result<URL, Error>) -> Void = { result in
+            let url: URL
+            do { url = try result.get() }
+            catch {
+                probe.cleanup()
+                probeBusy = false
+                if (error as? CocoaError)?.code == .userCancelled {
+                    probeStatus = export ? "Сохранить: отмена без подтверждения. Проверьте, не создан ли тестовый TXT." : "Открыть: отмена, результат выбора не получен."
+                } else if error is FilesPickerFailure {
+                    probeStatus = "\(title): «Файлы» не вернули результат. При сохранении проверьте, не создан ли тестовый TXT."
+                } else {
+                    probeStatus = "\(title): не удалось получить результат системного окна."
+                }
+                return
+            }
+            probeStatus = "\(title): системная кнопка подтвердила выбор. Проверяем байты…"
+            if export {
+                // Capture the grant while the native delegate is still active.
+                guard url.startAccessingSecurityScopedResource() else {
+                    // The native exporter may grant write-only access. Do
+                    // not coordinate a read on an ungranted remote URL.
+                    probe.cleanup()
+                    probeBusy = false
+                    probeStatus = "Сохранить: системное подтверждение есть, но содержимое проверить не удалось."
+                    return
+                }
+                Task {
+                    defer {
+                        url.stopAccessingSecurityScopedResource()
+                        probe.cleanup()
+                        probeBusy = false
+                    }
+                    do {
+                        try await Task.detached(priority: .utility) { try probe.verifyExport(url) }.value
+                        probeStatus = "Сохранить: подтверждено и проверены байты."
+                    } catch {
+                        probeStatus = "Сохранить: системное подтверждение есть, но содержимое проверить не удалось."
+                    }
+                }
+            } else {
+                let folder: PickedDownloadFolder
+                do { folder = try PickedDownloadFolder(url: url, access: .live) }
+                catch {
+                    probe.cleanup()
+                    probeBusy = false
+                    probeStatus = "Открыть: кнопка сработала, но нет разрешения на папку."
+                    return
+                }
+                Task {
+                    defer {
+                        folder.close()
+                        probe.cleanup()
+                        probeBusy = false
+                    }
+                    do {
+                        try await Task.detached(priority: .utility) { try probe.verifyFolder(folder) }.value
+                        probeStatus = "Открыть: подтверждено, запись и чтение прошли."
+                    } catch let error as FolderFailure {
+                        probeStatus = "Открыть: кнопка сработала. " + (error.errorDescription ?? "Ошибка доступа.")
+                    } catch is FilesDiagnosticProbe.Failure {
+                        probeStatus = "Открыть: кнопка сработала, но содержимое проверить не удалось."
+                    } catch {
+                        probeStatus = "Открыть: кнопка сработала, но папка недоступна для записи или чтения."
+                    }
+                }
+            }
+        }
+        if export { files.exportDiagnostic(probe.source, completion: completion) }
+        else { files.chooseFolder(diagnostic: true, completion: completion) }
+    }
+
     private var settingsView: some View {
         Form {
             folderSettings
+            Section {
+                Button {
+                    withAnimation { probeExpanded.toggle() }
+                } label: {
+                    HStack {
+                        Text("Диагностика «Файлов»")
+                        Spacer()
+                        Image(systemName: probeExpanded ? "chevron.down" : "chevron.right")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .accessibilityIdentifier("filesDiagnostic")
+                .disabled(probeBusy)
+                if probeExpanded {
+                    Text("Проверяет системные кнопки отдельно от GitHub. Выбор папки или сохранение создаст один маленький тестовый TXT; его можно удалить. Настройки загрузок не меняются.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Button("Проверить «Открыть»") { runFilesProbe(export: false) }
+                        .accessibilityIdentifier("probeOpen")
+                        .disabled(probeBusy || model.downloadBusy || files.presenting)
+                    Button("Проверить «Сохранить»") { runFilesProbe(export: true) }
+                        .accessibilityIdentifier("probeSave")
+                        .disabled(probeBusy || model.downloadBusy || files.presenting)
+                    if probeBusy && files.presenting {
+                        Button("Прервать проверку", role: .cancel) { files.cancelSelection() }
+                    }
+                    if !probeStatus.isEmpty {
+                        Text(probeStatus).font(.footnote)
+                            .accessibilityIdentifier("filesProbeStatus")
+                            .textSelection(.enabled)
+                    }
+                }
+            }
             Section("Доступ к GitHub") {
                 if model.hasToken { Label("Токен хранится на этом iPhone", systemImage: "checkmark.shield") }
                 SecureField("github_pat_…", text: $draftToken)
@@ -917,13 +1050,13 @@ extension Repos {
                 case "/user": body = "{}"
                 case "/repos/fixture/demo": body = #"{"id":7,"full_name":"fixture/demo","visibility":"private","archived":false}"#
                 case "/repos/fixture/demo/actions/runs": body = #"{"workflow_runs":[]}"#
-                case "/repos/fixture/demo/releases": body = #"[{"id":55,"tag_name":"v1","name":"Fixture","draft":false,"prerelease":false,"assets":[{"id":12,"name":"RepoSwitchSaveTest.txt","size":5,"state":"uploaded","content_type":"text/plain"},{"id":13,"name":"RepoSwitchCancelTest.txt","size":5,"state":"uploaded","content_type":"text/plain"}]}]"#
+                case "/repos/fixture/demo/releases": body = #"[{"id":55,"tag_name":"v1","name":"Fixture","draft":false,"prerelease":false,"assets":[{"id":12,"name":"RepoSwitchSaveTest.txt","size":5,"state":"uploaded","content_type":"text/plain"},{"id":13,"name":"RepoSwitchCancelTest.txt","size":5,"state":"uploaded","content_type":"text/plain"},{"id":14,"name":"RepoSwitchLocalTest.txt","size":5,"state":"uploaded","content_type":"text/plain"}]}]"#
                 case "/repos/fixture/demo/releases/latest": body = #"{"id":55}"#
                 default: throw RepoError.unclear
                 }
                 return (Data(body.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
             }, downloadTransport: { request, progress in
-                guard let url = request.url, ["/repos/fixture/demo/releases/assets/12","/repos/fixture/demo/releases/assets/13"].contains(url.path) else { throw RepoError.unclear }
+                guard let url = request.url, ["/repos/fixture/demo/releases/assets/12","/repos/fixture/demo/releases/assets/13","/repos/fixture/demo/releases/assets/14"].contains(url.path) else { throw RepoError.unclear }
                 // This is a simulator-only synthetic transport. Mark actual
                 // byte-fetch calls so CI proves a cancelled folder choice
                 // did not download even a temporary file.

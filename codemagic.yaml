@@ -4,7 +4,7 @@ workflows:
   reposwitch_unsigned:
     name: RepoSwitch unsigned iPhone (Xcode 26.2)
     instance_type: mac_mini_m2
-    max_build_duration: 60
+    max_build_duration: 80
     environment:
       xcode: '26.2'
     scripts:
@@ -15,7 +15,7 @@ workflows:
           cd "$CM_BUILD_DIR"
           export DEVELOPER_DIR=/Applications/Xcode-26.2.app/Contents/Developer
           work="$(mktemp -d "${TMPDIR:-/tmp}/reposwitch-codemagic.XXXXXX")"
-          artifact="$CM_BUILD_DIR/build/codemagic-output/RepoSwitch-1.3.5-unsigned.ipa"
+          artifact="$CM_BUILD_DIR/build/codemagic-output/RepoSwitch-1.3.6-unsigned.ipa"
           diagnostic="$CM_BUILD_DIR/build/codemagic-output/RepoSwitch-fixture-diagnostics.zip"
           mkdir -p "$(dirname "$diagnostic")"
           # These exact paths belong exclusively to this ephemeral build output.
@@ -57,8 +57,8 @@ workflows:
           app="$work/RepoSwitch.xcarchive/Products/Applications/RepoSwitch.app"
           /usr/libexec/PlistBuddy -c 'Print :DTPlatformName' "$app/Info.plist" | grep -qx iphoneos
           lipo "$app/RepoSwitch" -verify_arch arm64
-          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist" | grep -qx 1.3.5
-          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist" | grep -qx 11
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist" | grep -qx 1.3.6
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist" | grep -qx 12
           /usr/libexec/PlistBuddy -c 'Print :UIFileSharingEnabled' "$app/Info.plist" | grep -qx true
           /usr/libexec/PlistBuddy -c 'Print :LSSupportsOpeningDocumentsInPlace' "$app/Info.plist" | grep -qx true
 
@@ -68,22 +68,24 @@ workflows:
           xcrun simctl bootstatus "$device" -b
           args=(-project RepoSwitch.xcodeproj -scheme RepoSwitch
             -destination "platform=iOS Simulator,id=$device" -derivedDataPath "$work/test-build"
-            -parallel-testing-enabled NO -configuration Debug)
+            -parallel-testing-enabled NO -configuration Release)
           xcodebuild "${args[@]}" build-for-testing
 
           # Give Files a genuine second app's local directory. Simulator only;
           # this helper and test payload are never included in the IPA.
           helper="$work/StorageFixture.app"
-          ditto "$work/test-build/Build/Products/Debug-iphonesimulator/RepoSwitch.app" "$helper"
+          ditto "$work/test-build/Build/Products/Release-iphonesimulator/RepoSwitch.app" "$helper"
           /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier io.reposwitch.storagefixture' "$helper/Info.plist"
           /usr/libexec/PlistBuddy -c 'Set :CFBundleDisplayName StorageFixture' "$helper/Info.plist"
           /usr/libexec/PlistBuddy -c 'Set :CFBundleName StorageFixture' "$helper/Info.plist"
           codesign --force --deep --sign - "$helper"
           xcrun simctl install "$device" "$helper"
           fixture=$(xcrun simctl get_app_container "$device" io.reposwitch.storagefixture data)
-          mkdir -p "$fixture/Documents/ExternalFolderTest" "$fixture/Documents/AskExportTarget"
+          mkdir -p "$fixture/Documents/ExternalFolderTest" "$fixture/Documents/AskExportTarget" "$fixture/Documents/NativeOpenTarget" "$fixture/Documents/NativeSaveTarget"
           printf 'Explicit export fixture' > "$fixture/Documents/AskExportTarget/marker.txt"
           printf 'Folder selection fixture' > "$fixture/Documents/ExternalFolderTest/marker.txt"
+          printf 'Open probe fixture' > "$fixture/Documents/NativeOpenTarget/marker.txt"
+          printf 'Save probe fixture' > "$fixture/Documents/NativeSaveTarget/marker.txt"
           xcrun simctl launch "$device" io.reposwitch.storagefixture
 
           # On failure the fixture-only accessibility hierarchy is printed by
@@ -91,7 +93,7 @@ workflows:
           if ! xcodebuild "${args[@]}" test-without-building; then
             testapp=$(xcrun simctl get_app_container "$device" io.reposwitch.mobile data || true)
             if [ -n "$testapp" ]; then
-              for name in RepoSwitchSaveTest.txt RepoSwitchCancelTest.txt; do
+              for name in RepoSwitchSaveTest.txt RepoSwitchCancelTest.txt RepoSwitchLocalTest.txt RepoSwitchNativeOpenProbe.txt RepoSwitchNativeSaveProbe.txt; do
                 printf 'Fixture %s, final files in app Documents: ' "$name"
                 find "$testapp/Documents" -name "$name" -type f | wc -l
                 printf 'Fixture %s, final files in external fixture: ' "$name"
@@ -103,7 +105,7 @@ workflows:
             # Only synthetic simulator data; no real user token, path or files.
             mkdir -p "$work/fixture-diagnostics"
             if [ -n "$testapp" ]; then
-              for id in 12 13; do
+              for id in 12 13 14; do
                 if [ -f "$testapp/Library/Caches/RepoSwitch-FixtureFetch-$id" ]; then
                   printf 'Fixture asset %s: byte transport called\n' "$id"
                 else
@@ -147,6 +149,21 @@ workflows:
           assert not list((app/'tmp/RepoSwitch-PendingExports-v1').glob('*'))
           assert (app/'Library/Caches/RepoSwitch-FixtureFetch-12').is_file()
           assert not (app/'Library/Caches/RepoSwitch-FixtureFetch-13').exists(), 'cancelled choice must not fetch file bytes'
+          local = own / 'Downloads' / 'RepoSwitchLocalTest.txt'
+          assert local.read_bytes() == b'hello'
+          assert set(own.rglob('RepoSwitchLocalTest*.txt')) == {local}
+          assert not list((helper/'Documents').rglob('RepoSwitchLocalTest*.txt'))
+          assert (app/'Library/Caches/RepoSwitch-FixtureFetch-14').is_file()
+          probe_bytes = b'RepoSwitch Files diagnostic v1\n'
+          for mode, directory in [('Open','NativeOpenTarget'), ('Save','NativeSaveTarget')]:
+              name = f'RepoSwitchNative{mode}Probe.txt'
+              destination = helper / 'Documents' / directory / name
+              assert destination.read_bytes() == probe_bytes
+              assert set((helper/'Documents').rglob(f'RepoSwitchNative{mode}Probe*.txt')) == {destination}
+              assert not list(own.rglob(f'RepoSwitchNative{mode}Probe*.txt'))
+              assert not list((app/'tmp').rglob(f'RepoSwitchNative{mode}Probe*.txt')), 'private diagnostic staging left'
+          assert not list((app/'tmp/RepoSwitch-FilesProbe-v1').glob('*'))
+          print('PASS: native Open and Save confirmed with exact external bytes; local fallback saved once without picker.')
           print('PASS: one file per save, no download on cancel, external bookmark after relaunch, no export staging left.')
           PY
 
@@ -155,10 +172,10 @@ workflows:
           echo 'Packaging verified unsigned IPA'
           mkdir -p "$work/package/Payload"
           ditto "$app" "$work/package/Payload/RepoSwitch.app"
-          (cd "$work/package" && zip -qry "$work/RepoSwitch-1.3.5-unsigned.ipa" Payload)
-          unzip -tq "$work/RepoSwitch-1.3.5-unsigned.ipa"
+          (cd "$work/package" && zip -qry "$work/RepoSwitch-1.3.6-unsigned.ipa" Payload)
+          unzip -tq "$work/RepoSwitch-1.3.6-unsigned.ipa"
           mkdir -p "$(dirname "$artifact")"
-          mv "$work/RepoSwitch-1.3.5-unsigned.ipa" "$artifact"
+          mv "$work/RepoSwitch-1.3.6-unsigned.ipa" "$artifact"
     artifacts:
-      - build/codemagic-output/RepoSwitch-1.3.5-unsigned.ipa
+      - build/codemagic-output/RepoSwitch-1.3.6-unsigned.ipa
       - build/codemagic-output/RepoSwitch-fixture-diagnostics.zip

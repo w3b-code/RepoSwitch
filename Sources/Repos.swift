@@ -426,11 +426,11 @@ final class Repos: ObservableObject {
             url = try result.get()
         } catch {
             if (error as? CocoaError)?.code == .fileReadUnknown {
-                selectionError = "Система вернула пустой список папок. Попробуйте «Спрашивать каждый раз»."
+                selectionError = "Система вернула пустой список папок. Можно использовать «Загрузки RepoSwitch»."
             } else if error is FilesPickerFailure {
                 selectionError = "«Файлы» закрылись, не подтвердив выбор. Настройка не изменена."
             } else if (error as? CocoaError)?.code != .userCancelled {
-                selectionError = "«Файлы» не вернули папку. Выберите «Спрашивать каждый раз», и подтвердите папку кнопкой «Открыть»."
+                selectionError = "«Файлы» не вернули папку. Можно использовать «Загрузки RepoSwitch» без выбора папки."
             }
             return
         }
@@ -502,11 +502,14 @@ final class Repos: ObservableObject {
         do {
             picked = try PickedDownloadFolder(url: result.get(), access: folderAccess)
         } catch {
-            if (error as? CocoaError)?.code == .userCancelled || error is FilesPickerFailure {
+            if (error as? CocoaError)?.code == .userCancelled {
                 // There cannot be a downloaded copy here: the picker ran
                 // BEFORE the transfer. Safe even if iOS omitted Cancel.
                 download?.phase = .empty
                 download?.message = "Скачивание отменено. Файл не загружался."
+            } else if error is FilesPickerFailure {
+                download?.phase = .failed
+                download?.message = "«Файлы» не подтвердили выбор. Файл не загружался. Можно использовать «Загрузки RepoSwitch» в настройках."
             } else {
                 download?.phase = .failed
                 download?.message = "Папка не выбрана или недоступна. Файл не загружался."
