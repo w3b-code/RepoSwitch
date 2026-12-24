@@ -254,4 +254,89 @@ final class FolderUITests: XCTestCase {
         tap(app.buttons["asset-12"])
         waitForStatus("ExternalFolderTest", in: app)
     }
+    @MainActor private func launchFilesProbe() -> XCUIApplication {
+        let app = launch(["-downloadFixture"])
+        tap(app.buttons["settings"])
+        let disclosure = app.buttons["filesDiagnostic"]
+        if !app.buttons["probeOpen"].exists { tap(disclosure) }
+        XCTAssertTrue(app.buttons["probeOpen"].waitForExistence(timeout: 20))
+        return app
+    }
+
+    @MainActor private func waitForProbeStatus(_ text: String, or alternative: String? = nil, in app: XCUIApplication) {
+        let status = app.staticTexts["filesProbeStatus"]
+        let predicate: NSPredicate
+        if let alternative {
+            predicate = NSPredicate(format: "exists == true AND (label CONTAINS %@ OR label CONTAINS %@)", text, alternative)
+        } else {
+            predicate = NSPredicate(format: "exists == true AND label CONTAINS %@", text)
+        }
+        let finished = XCTNSPredicateExpectation(predicate: predicate, object: status)
+        guard XCTWaiter.wait(for: [finished], timeout: 75) == .completed else {
+            let capture = XCTAttachment(screenshot: app.screenshot())
+            capture.name = "Files-probe-failure"
+            capture.lifetime = .keepAlways
+            add(capture)
+            XCTFail("No native result for diagnostic; last status: \(status.exists ? status.label : "<absent>")")
+            return
+        }
+        let nav = app.navigationBars["FullDocumentManagerViewControllerNavigationBar"]
+        let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: nav)
+        XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 45), .completed, "Actual native panel must dismiss")
+    }
+
+    @MainActor func testDiagnosticNativeOpenButtonReturnsGrantAndWritesActualBytes() {
+        let app = launchFilesProbe()
+        tap(app.buttons["probeOpen"])
+        guard chooseExternalDownloadTarget(app, targetName: "NativeOpenTarget") else { return }
+        confirmDownloadFolder(app)
+        waitForProbeStatus("Открыть: подтверждено, запись и чтение прошли.", in: app)
+        XCTAssertTrue(app.buttons["probeSave"].isEnabled)
+    }
+
+    @MainActor func testDiagnosticNativeSaveButtonExportsActualBytes() {
+        let app = launchFilesProbe()
+        tap(app.buttons["probeSave"])
+        guard chooseExternalDownloadTarget(app, targetName: "NativeSaveTarget") else { return }
+        let nav = app.navigationBars["FullDocumentManagerViewControllerNavigationBar"]
+        let save = nav.buttons.matching(NSPredicate(format: "label IN %@ OR identifier IN %@", ["Save", "Сохранить"], ["SaveButton", "DOCSaveButton"])).firstMatch
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate(
+            format: "exists == true AND hittable == true AND enabled == true"), object: save)
+        guard XCTWaiter.wait(for: [ready], timeout: 60) == .completed else {
+            let capture = XCTAttachment(screenshot: app.screenshot())
+            capture.name = "Native-Save-unavailable"
+            capture.lifetime = .keepAlways
+            add(capture)
+            XCTFail("Native Save button not tappable in verified external folder")
+            return
+        }
+        let capture = XCTAttachment(screenshot: app.screenshot())
+        capture.name = "Native-Save-before-tap"
+        capture.lifetime = .keepAlways
+        add(capture)
+        save.tap()
+        // Some exporters grant write but not subsequent read. A confirmed
+        // native result is mandatory; the independent host filesystem oracle
+        // verifies exact bytes, single destination, and no private copy.
+        waitForProbeStatus("Сохранить: подтверждено и проверены байты.", or:
+                           "Сохранить: системное подтверждение есть, но содержимое проверить не удалось.", in: app)
+        XCTAssertTrue(app.buttons["probeOpen"].isEnabled)
+    }
+
+    @MainActor func testLocalDownloadsFallbackDoesNotRequireNativePicker() {
+        let app = launch(["-downloadFixture"])
+        tap(app.buttons["settings"])
+        tap(app.buttons["Спрашивать каждый раз"])
+        tap(app.buttons["localDownloadsFallback"])
+        waitForValue("Downloads", on: app.buttons["pickFolder"])
+        app.terminate()
+        app.launch()
+        tap(app.buttons["settings"])
+        waitForValue("Downloads", on: app.buttons["pickFolder"])
+        tap(app.navigationBars["Настройки"].buttons["BackButton"])
+        openRelease(app)
+        tap(app.buttons["asset-14"])
+        waitForStatus("Скачано · RepoSwitchLocalTest.txt", in: app)
+        waitForStatus("Downloads", in: app)
+    }
 }

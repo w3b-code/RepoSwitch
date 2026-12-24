@@ -324,10 +324,12 @@ final class PickedDownloadFolder: @unchecked Sendable {
 enum LegacyExportCleanup {
     private static let clean: Void = {
         let fm = FileManager.default
-        let root = fm.temporaryDirectory.appendingPathComponent("RepoSwitch-PendingExports-v1", isDirectory: true)
-        if let entries = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) {
-            for entry in entries where UUID(uuidString: entry.lastPathComponent) != nil {
-                try? fm.removeItem(at: entry)
+        for name in ["RepoSwitch-PendingExports-v1", "RepoSwitch-FilesProbe-v1"] {
+            let root = fm.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
+            if let entries = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) {
+                for entry in entries where UUID(uuidString: entry.lastPathComponent) != nil {
+                    try? fm.removeItem(at: entry)
+                }
             }
         }
     }()
@@ -340,6 +342,7 @@ enum LegacyExportCleanup {
 /// only count foreground, transition-free observations.
 enum FilesPickerFailure: Error {
     case dismissedWithoutResult
+    case diagnosticTimeout
 }
 
 struct FilesDismissalMonitor {
@@ -366,4 +369,63 @@ struct FilesDismissalMonitor {
         guard missingSamples >= 48 else { return .wait }
         return .unconfirmed
     }
+}
+
+/// Synthetic, opt-in Files diagnostic. No account data, no network and no
+/// persistent copy in Documents. The user explicitly chooses where to put it.
+struct FilesDiagnosticProbe: Sendable {
+    enum Failure: Error { case unreadable, mismatched }
+    let root: URL
+    let source: URL
+    static let payload = Data("RepoSwitch Files diagnostic v1\n".utf8)
+
+    init(filename: String) throws {
+        guard GitHub.safeFilename(filename) else { throw RepoError.downloadInvalid }
+        let fm = FileManager.default
+        let parent = fm.temporaryDirectory.appendingPathComponent("RepoSwitch-FilesProbe-v1", isDirectory: true)
+        root = parent.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        source = root.appendingPathComponent(filename, isDirectory: false)
+        do {
+            try fm.createDirectory(at: root, withIntermediateDirectories: true)
+            try Self.payload.write(to: source, options: .atomic)
+        } catch {
+            try? fm.removeItem(at: root)
+            throw error
+        }
+    }
+
+    /// Native Save has delivered a destination URL. Do not equate that to
+    /// verified bytes if the provider withholds read access or returns source.
+    func verifyExport(_ url: URL) throws {
+        guard url.isFileURL, url.resolvingSymlinksInPath().standardizedFileURL != source.resolvingSymlinksInPath().standardizedFileURL else {
+            throw Failure.unreadable
+        }
+        try Self.verify(url)
+    }
+
+    func verifyFolder(_ folder: PickedDownloadFolder) throws {
+        try folder.validate()
+        let file = try folder.save(temporary: source, name: source.lastPathComponent)
+        try Self.verify(file.url)
+    }
+
+    private static func verify(_ url: URL) throws {
+        var coordinationError: NSError?
+        var result: Result<Bool, Error>?
+        NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { coordinated in
+            result = Result {
+                // The probe is small; never read an arbitrary large file if
+                // a defective provider returned the wrong URL.
+                let size = try coordinated.resourceValues(forKeys: [.fileSizeKey]).fileSize
+                guard size == Self.payload.count else { return false }
+                return try Data(contentsOf: coordinated) == Self.payload
+            }
+        }
+        guard coordinationError == nil, let result else { throw Failure.unreadable }
+        let verified: Bool
+        do { verified = try result.get() } catch { throw Failure.unreadable }
+        guard verified else { throw Failure.mismatched }
+    }
+
+    func cleanup() { try? FileManager.default.removeItem(at: root) }
 }

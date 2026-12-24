@@ -386,7 +386,7 @@ struct Tests {
 
         // Cancel or unconfirmed dismissal must not even call the byte
         // transport. Reject old callbacks and conflicting download requests.
-        let cancellationErrors: [Error] = [CocoaError(.userCancelled), FilesPickerFailure.dismissedWithoutResult]
+        let cancellationErrors: [Error] = [CocoaError(.userCancelled), FilesPickerFailure.dismissedWithoutResult, FilesPickerFailure.diagnosticTimeout]
         for error in cancellationErrors {
             model.downloadReleaseAsset(file, repo: repo, release: release)
             precondition(model.isDownloading(repo, .asset(file.id)))
@@ -403,6 +403,11 @@ struct Tests {
             model.receivedDownloadFolder(id: id, result: .failure(error))
             precondition(model.pendingFolderID == nil && !model.downloadBusy)
             let cancelledMessage = model.download?.message
+            if error is FilesPickerFailure {
+                precondition(cancelledMessage?.contains("не подтвердили выбор") == true)
+            } else {
+                precondition(cancelledMessage == "Скачивание отменено. Файл не загружался.")
+            }
             model.receivedDownloadFolder(id: id, result: .success(userFolder))
             await model.waitForDownload()
             let afterCancel = (await tape.requests()).count
@@ -884,6 +889,21 @@ struct Tests {
             throw TestFailure.expectedFailure
         } catch RepoError.downloadFolderAccess { }
         precondition(!FileManager.default.fileExists(atPath: destination.appendingPathComponent("MustNotSave.zip").path))
+        // Diagnostics never accept source, wrong bytes or inaccessible output.
+        let probe = try FilesDiagnosticProbe(filename: "Probe.txt")
+        defer { probe.cleanup() }
+        precondition(FileManager.default.fileExists(atPath: probe.source.path))
+        do { try probe.verifyExport(probe.source); throw TestFailure.expectedFailure }
+        catch is FilesDiagnosticProbe.Failure { }
+        let output = temporaryRoot.appendingPathComponent("Probe-output.txt")
+        try Data("wrong".utf8).write(to: output)
+        do { try probe.verifyExport(output); throw TestFailure.expectedFailure }
+        catch is FilesDiagnosticProbe.Failure { }
+        try FilesDiagnosticProbe.payload.write(to: output)
+        try probe.verifyExport(output)
+        probe.cleanup()
+        precondition(!FileManager.default.fileExists(atPath: probe.root.path))
+        print("PASS: diagnostic probe requires actual destination bytes, rejects source and wrong contents, staging cleanup.")
         print("PASS: folder bookmark persistence, balanced scope access, stale/denied/invalid/no directory, coordinated save and collision behavior, no fallback on failure.")
         #endif
         print("PASS: release list/pre-release/draft, latest ID distinct from first result, latest 404/error, real paginated assets, source-specific Accept (reproduced 415 on old Actions header), binary release and ZIP redirect, secure downloads.")
