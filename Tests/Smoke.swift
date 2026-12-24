@@ -896,14 +896,23 @@ struct Tests {
         do { try probe.verifyExport(probe.source); throw TestFailure.expectedFailure }
         catch is FilesDiagnosticProbe.Failure { }
         let output = temporaryRoot.appendingPathComponent("Probe-output.txt")
-        try Data("wrong".utf8).write(to: output)
-        do { try probe.verifyExport(output); throw TestFailure.expectedFailure }
-        catch is FilesDiagnosticProbe.Failure { }
-        try FilesDiagnosticProbe.payload.write(to: output)
-        try probe.verifyExport(output)
+        let bytes = FilesDiagnosticProbe.payload
+        // Re-use exactly the same URL after changing its size and contents.
+        // Cached URL metadata must never change the actual-contents verdict.
+        for wrong in [Data(), Data("wrong".utf8), Data(repeating: 0x78, count: bytes.count), bytes + Data([0x00])] {
+            try wrong.write(to: output)
+            do { try probe.verifyExport(output); throw TestFailure.expectedFailure }
+            catch FilesDiagnosticProbe.Failure.mismatched { }
+            try bytes.write(to: output)
+            try probe.verifyExport(output)
+        }
+        let directory = temporaryRoot.appendingPathComponent("Probe-directory", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        do { try probe.verifyExport(directory); throw TestFailure.expectedFailure }
+        catch FilesDiagnosticProbe.Failure.unreadable { }
         probe.cleanup()
         precondition(!FileManager.default.fileExists(atPath: probe.root.path))
-        print("PASS: diagnostic probe requires actual destination bytes, rejects source and wrong contents, staging cleanup.")
+        print("PASS: diagnostic probe requires actual destination bytes, rejects source, short/oversized/same-size wrong bytes and directory; same URL rewrite and staging cleanup.")
         print("PASS: folder bookmark persistence, balanced scope access, stale/denied/invalid/no directory, coordinated save and collision behavior, no fallback on failure.")
         #endif
         print("PASS: release list/pre-release/draft, latest ID distinct from first result, latest 404/error, real paginated assets, source-specific Accept (reproduced 415 on old Actions header), binary release and ZIP redirect, secure downloads.")

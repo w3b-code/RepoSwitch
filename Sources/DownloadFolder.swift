@@ -414,11 +414,24 @@ struct FilesDiagnosticProbe: Sendable {
         var result: Result<Bool, Error>?
         NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { coordinated in
             result = Result {
-                // The probe is small; never read an arbitrary large file if
-                // a defective provider returned the wrong URL.
-                let size = try coordinated.resourceValues(forKeys: [.fileSizeKey]).fileSize
-                guard size == Self.payload.count else { return false }
-                return try Data(contentsOf: coordinated) == Self.payload
+                // URL resource values may cache file size across rewrites.
+                // Read the actual current contents, bounded to one byte more
+                // than the known small payload. The extra byte detects even
+                // an oversized file with an otherwise correct prefix.
+                guard coordinated.isFileURL,
+                      try coordinated.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                    throw Failure.unreadable
+                }
+                let handle = try FileHandle(forReadingFrom: coordinated)
+                defer { try? handle.close() }
+                let limit = Self.payload.count + 1
+                var actual = Data()
+                while actual.count < limit {
+                    guard let next = try handle.read(upToCount: limit - actual.count),
+                          !next.isEmpty else { break }
+                    actual.append(next)
+                }
+                return actual == Self.payload
             }
         }
         guard coordinationError == nil, let result else { throw Failure.unreadable }
