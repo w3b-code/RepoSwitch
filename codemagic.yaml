@@ -4,7 +4,7 @@ workflows:
   reposwitch_unsigned:
     name: RepoSwitch unsigned iPhone (Xcode 26.2)
     instance_type: mac_mini_m2
-    max_build_duration: 80
+    max_build_duration: 115
     environment:
       xcode: '26.2'
     scripts:
@@ -62,49 +62,32 @@ workflows:
           /usr/libexec/PlistBuddy -c 'Print :UIFileSharingEnabled' "$app/Info.plist" | grep -qx true
           /usr/libexec/PlistBuddy -c 'Print :LSSupportsOpeningDocumentsInPlace' "$app/Info.plist" | grep -qx true
 
-          echo 'Testing real Files folder grants, save and cancellation'
-          # Codemagic may already have the selected device booted.
-          xcrun simctl boot "$device" || true
-          xcrun simctl bootstatus "$device" -b
+          echo 'Building Release tests once for all fresh simulator groups'
           args=(-project RepoSwitch.xcodeproj -scheme RepoSwitch
             -destination "platform=iOS Simulator,id=$device" -derivedDataPath "$work/test-build"
-            -parallel-testing-enabled NO -configuration Release)
+            -parallel-testing-enabled NO -configuration Release ONLY_ACTIVE_ARCH=YES)
           xcodebuild "${args[@]}" build-for-testing
 
-          # Give Files a genuine second app's local directory. Simulator only;
-          # this helper and test payload are never included in the IPA.
+          # Each named group runs on a freshly erased ephemeral CI simulator.
+          # Reusing the build products saves time on this single Mac without
+          # carrying persisted bookmarks, Files navigation or output between groups.
           helper="$work/StorageFixture.app"
           ditto "$work/test-build/Build/Products/Release-iphonesimulator/RepoSwitch.app" "$helper"
           /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier io.reposwitch.storagefixture' "$helper/Info.plist"
           /usr/libexec/PlistBuddy -c 'Set :CFBundleDisplayName StorageFixture' "$helper/Info.plist"
           /usr/libexec/PlistBuddy -c 'Set :CFBundleName StorageFixture' "$helper/Info.plist"
           codesign --force --deep --sign - "$helper"
-          xcrun simctl install "$device" "$helper"
-          fixture=$(xcrun simctl get_app_container "$device" io.reposwitch.storagefixture data)
-          mkdir -p "$fixture/Documents/ExternalFolderTest" "$fixture/Documents/AskExportTarget" "$fixture/Documents/NativeOpenTarget" "$fixture/Documents/NativeSaveTarget"
-          printf 'Explicit export fixture' > "$fixture/Documents/AskExportTarget/marker.txt"
-          printf 'Folder selection fixture' > "$fixture/Documents/ExternalFolderTest/marker.txt"
-          printf 'Open probe fixture' > "$fixture/Documents/NativeOpenTarget/marker.txt"
-          printf 'Save probe fixture' > "$fixture/Documents/NativeSaveTarget/marker.txt"
-          xcrun simctl launch "$device" io.reposwitch.storagefixture
 
-          # On failure the fixture-only accessibility hierarchy is printed by
-          # XCTest. Report only known synthetic filenames, not user data.
-          if ! xcodebuild "${args[@]}" test-without-building; then
+          capture_failure() {
+            local group="$1" fixture="$2" log="$3" result="$4"
+            local output="$work/fixture-diagnostics/$group" testapp trace id name
+            mkdir -p "$output"
+            if [ -f "$log" ]; then cp "$log" "$output/"; fi
+            xcrun simctl io "$device" screenshot "$output/screen.png" || true
             testapp=$(xcrun simctl get_app_container "$device" io.reposwitch.mobile data || true)
             if [ -n "$testapp" ]; then
-              for name in RepoSwitchSaveTest.txt RepoSwitchCancelTest.txt RepoSwitchLocalTest.txt RepoSwitchNativeOpenProbe.txt RepoSwitchNativeSaveProbe.txt; do
-                printf 'Fixture %s, final files in app Documents: ' "$name"
-                find "$testapp/Documents" -name "$name" -type f | wc -l
-                printf 'Fixture %s, final files in external fixture: ' "$name"
-                find "$fixture/Documents" -name "$name" -type f | wc -l
-                printf 'Fixture %s, remaining legacy app-owned staging: ' "$name"
-                find "$testapp/tmp/RepoSwitch-PendingExports-v1" -name "$name" -type f 2>/dev/null | wc -l || true
-              done
-            fi
-            # Only synthetic simulator data; no real user token, path or files.
-            mkdir -p "$work/fixture-diagnostics"
-            if [ -n "$testapp" ]; then
+              trace="$testapp/Library/Caches/RepoSwitch-FilesFixture.log"
+              if [ -f "$trace" ]; then cat "$trace"; cp "$trace" "$output/lifecycle.log"; fi
               for id in 12 13 14; do
                 if [ -f "$testapp/Library/Caches/RepoSwitch-FixtureFetch-$id" ]; then
                   printf 'Fixture asset %s: byte transport called\n' "$id"
@@ -112,60 +95,67 @@ workflows:
                   printf 'Fixture asset %s: byte transport not called\n' "$id"
                 fi
               done
-              trace="$testapp/Library/Caches/RepoSwitch-FilesFixture.log"
-              if [ -f "$trace" ]; then
-                cat "$trace"
-                cp "$trace" "$work/fixture-diagnostics/lifecycle.log"
-              fi
+              for name in RepoSwitchSaveTest.txt RepoSwitchCancelTest.txt RepoSwitchLocalTest.txt RepoSwitchNativeOpenProbe.txt RepoSwitchNativeSaveProbe.txt; do
+                printf 'Fixture %s, final files in app Documents: ' "$name"
+                find "$testapp/Documents" -name "$name" -type f | wc -l
+                printf 'Fixture %s, final files in external fixture: ' "$name"
+                find "$fixture/Documents" -name "$name" -type f | wc -l
+              done
             fi
-            for result in "$work"/test-build/Logs/Test/*.xcresult; do
-              [ -d "$result" ] || continue
-              # This path executes only if the synthetic UI suite failed.
-              # --only-failures omitted explicit keepAlways screenshots on
-              # #27, leaving no evidence of the visible dismissal control.
-              xcrun xcresulttool export attachments --path "$result" --output-path "$work/fixture-diagnostics" || true
-            done
-            # Retain diagnostic fixtures only on failure, never a partial IPA.
+            if [ -d "$result" ]; then
+              xcrun xcresulttool export attachments --path "$result" --output-path "$output" || true
+            fi
+            # Retain only synthetic failure diagnostics, never a partial IPA.
             (cd "$work/fixture-diagnostics" && zip -qry "$diagnostic" .) || true
-            exit 65
-          fi
-          testapp=$(xcrun simctl get_app_container "$device" io.reposwitch.mobile data)
-          python3 - "$testapp" "$fixture" <<'PY'
-          from pathlib import Path
-          import sys
-          app, helper = map(Path, sys.argv[1:])
-          own = app / 'Documents'
-          shared = helper / 'Documents' / 'ExternalFolderTest'
-          # One final output for the one-shot selected folder and one later,
-          # separate transfer straight to the persisted external directory.
-          exported = helper / 'Documents' / 'AskExportTarget' / 'RepoSwitchSaveTest.txt'
-          fixed = shared / 'RepoSwitchSaveTest.txt'
-          assert exported.read_bytes() == b'hello'
-          assert fixed.read_bytes() == b'hello'
-          assert set((helper/'Documents').rglob('RepoSwitchSaveTest*.txt')) == {exported, fixed}
-          assert not list(own.rglob('RepoSwitchSaveTest*.txt')), 'unexpected persistent app copy'
-          assert not list(own.rglob('RepoSwitchCancelTest*.txt'))
-          assert not list((helper/'Documents').rglob('RepoSwitchCancelTest*.txt'))
-          assert not list((app/'tmp/RepoSwitch-PendingExports-v1').glob('*'))
-          assert (app/'Library/Caches/RepoSwitch-FixtureFetch-12').is_file()
-          assert not (app/'Library/Caches/RepoSwitch-FixtureFetch-13').exists(), 'cancelled choice must not fetch file bytes'
-          local = own / 'Downloads' / 'RepoSwitchLocalTest.txt'
-          assert local.read_bytes() == b'hello'
-          assert set(own.rglob('RepoSwitchLocalTest*.txt')) == {local}
-          assert not list((helper/'Documents').rglob('RepoSwitchLocalTest*.txt'))
-          assert (app/'Library/Caches/RepoSwitch-FixtureFetch-14').is_file()
-          probe_bytes = b'RepoSwitch Files diagnostic v1\n'
-          for mode, directory in [('Open','NativeOpenTarget'), ('Save','NativeSaveTarget')]:
-              name = f'RepoSwitchNative{mode}Probe.txt'
-              destination = helper / 'Documents' / directory / name
-              assert destination.read_bytes() == probe_bytes
-              assert set((helper/'Documents').rglob(f'RepoSwitchNative{mode}Probe*.txt')) == {destination}
-              assert not list(own.rglob(f'RepoSwitchNative{mode}Probe*.txt'))
-              assert not list((app/'tmp').rglob(f'RepoSwitchNative{mode}Probe*.txt')), 'private diagnostic staging left'
-          assert not list((app/'tmp/RepoSwitch-FilesProbe-v1').glob('*'))
-          print('PASS: native Open and Save confirmed with exact external bytes; local fallback saved once without picker.')
-          print('PASS: one file per save, no download on cancel, external bookmark after relaunch, no export staging left.')
-          PY
+          }
+
+          for group in ask diagnostics fixed; do
+            echo "Testing fresh Files group: $group"
+            # Shutdown/erase only the chosen simulator in this disposable CI VM.
+            xcrun simctl shutdown "$device" || true
+            xcrun simctl erase "$device"
+            xcrun simctl boot "$device"
+            xcrun simctl bootstatus "$device" -b
+            xcrun simctl install "$device" "$helper"
+            fixture=$(xcrun simctl get_app_container "$device" io.reposwitch.storagefixture data)
+            for target in ExternalFolderTest AskExportTarget NativeOpenTarget NativeSaveTarget; do
+              mkdir -p "$fixture/Documents/$target/$target-Marker"
+              printf 'Synthetic fixture' > "$fixture/Documents/$target/marker.txt"
+            done
+            xcrun simctl launch "$device" io.reposwitch.storagefixture
+
+            case "$group" in
+              ask) tests=(testAskCancelProducesNoFile testAskSaveProducesOnlyOneExternalFile) ;;
+              diagnostics) tests=(testDiagnosticNativeOpenButtonReturnsGrantAndWritesActualBytes testDiagnosticNativeSaveButtonExportsActualBytes) ;;
+              fixed) tests=(testExternalOnMyIPhoneFolderSurvivesRelaunchAndSaves testLocalDownloadsFallbackDoesNotRequireNativePicker testOpenFolderAndRestoreSelection) ;;
+              *) echo "Unexpected Files group"; exit 2 ;;
+            esac
+            selectors=()
+            for test in "${tests[@]}"; do
+              selectors+=("-only-testing:FolderUITests/FolderUITests/$test")
+            done
+            log="$work/files-$group.log"
+            result="$work/fixture-$group.xcresult"
+            if ! xcodebuild "${args[@]}" \
+                -test-timeouts-enabled YES -default-test-execution-time-allowance 900 \
+                -maximum-test-execution-time-allowance 900 \
+                -resultBundlePath "$result" "${selectors[@]}" test-without-building 2>&1 | tee "$log"; then
+              capture_failure "$group" "$fixture" "$log" "$result"
+              exit 65
+            fi
+            # All selected cases must report a real pass, not skipped/zero tests.
+            for test in "${tests[@]}"; do
+              if ! grep -F "Test Case '-[FolderUITests.FolderUITests $test]' passed" "$log"; then
+                capture_failure "$group" "$fixture" "$log" "$result"
+                exit 65
+              fi
+            done
+            testapp=$(xcrun simctl get_app_container "$device" io.reposwitch.mobile data)
+            if ! python3 Tests/FilesOracle.py "$group" "$testapp" "$fixture"; then
+              capture_failure "$group" "$fixture" "$log" "$result"
+              exit 65
+            fi
+          done
 
           # Only after the UI tests and independent filesystem oracle pass,
           # produce the single downloadable, unsigned arm64 IPA.
