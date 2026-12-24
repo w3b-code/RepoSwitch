@@ -63,7 +63,10 @@ final class FolderUITests: XCTestCase {
         let ready = XCTNSPredicateExpectation(predicate: NSPredicate(
             format: "exists == true AND hittable == true AND enabled == true"), object: open)
         guard XCTWaiter.wait(for: [ready], timeout: 60) == .completed else {
-            print("Folder picker navigation: \(nav.buttons.allElementsBoundByIndex.map { $0.label })")
+            let capture = XCTAttachment(screenshot: app.screenshot())
+            capture.name = "Native-Open-unavailable"
+            capture.lifetime = .keepAlways
+            add(capture)
             XCTFail("Files Open unavailable in selected external folder")
             return
         }
@@ -78,43 +81,50 @@ final class FolderUITests: XCTestCase {
             return false
         }
         let up = nav.buttons["BackButton"]
-        func folderNamed(_ prefix: String) -> XCUIElement {
-            // Match the exact semantic approach verified by the external
-            // folder-opening test: Files' remote cells can be nested other
-            // accessibility types on a different simulator image.
-            files.descendants(matching: .any)
-                 .matching(NSPredicate(format: "label BEGINSWITH[c] %@", prefix)).firstMatch
+        // #30 logged these actual remote controls as Cell, including
+        // "StorageFixture, Container" and "AskExportTarget, Folder".
+        // Avoid .any descendants and title-button debug snapshot retries.
+        func namedCell(_ name: String) -> XCUIElement {
+            // The comma is the delimiter before Files' localized type
+            // suffix. This matches the exact name, never another prefix.
+            files.cells.matching(NSPredicate(format: "label == %@ OR label BEGINSWITH %@", name, name + ",")).firstMatch
         }
-        let title = nav.buttons.matching(NSPredicate(format: "label BEGINSWITH[c] %@", targetName)).firstMatch
-        let target = folderNamed(targetName)
-        let storage = folderNamed("StorageFixture")
-        let local = files.descendants(matching: .any).matching(NSPredicate(
-            format: "label IN %@ OR label BEGINSWITH[c] %@ OR label BEGINSWITH[c] %@",
+        let target = namedCell(targetName)
+        let marker = namedCell(targetName + "-Marker")
+        let storage = namedCell("StorageFixture")
+        let local = files.cells.matching(NSPredicate(format:
+            "label IN %@ OR label BEGINSWITH %@ OR label BEGINSWITH %@",
             ["On My iPhone", "На iPhone"], "On My iPhone,", "На iPhone,")).firstMatch
-
-        // Files remembers its last visited location. Do not blindly tap
-        // Back twice; an Intel snapshot can lag after the first transition.
-        for _ in 0..<7 {
-            if title.exists { return true }
-            if target.exists && target.isHittable {
-                tap(target)
-                let confirmed = title.waitForExistence(timeout: 55)
-                XCTAssertTrue(confirmed, "Expected \(targetName) title")
-                return confirmed
+        // Each destination has a unique visible child folder created by CI.
+        // Confirm that exact child after a real navigation tap instead of
+        // querying a remote title button that may not be exposed. A separate
+        // on-disk oracle also requires the exact destination and bytes.
+        func enterTarget() -> Bool {
+            target.tap()
+            guard marker.waitForExistence(timeout: 40) else {
+                let capture = XCTAttachment(screenshot: app.screenshot())
+                capture.name = "Missing-destination-marker"
+                capture.lifetime = .keepAlways
+                add(capture)
+                XCTFail("Expected visible marker in StorageFixture/\(targetName)")
+                return false
             }
+            return true
+        }
+
+        for _ in 0..<7 {
+            if marker.exists { return true }
+            if target.exists && target.isHittable { return enterTarget() }
             if storage.exists && storage.isHittable {
-                tap(storage)
-                guard target.waitForExistence(timeout: 60) else {
+                storage.tap()
+                guard target.waitForExistence(timeout: 60), target.isHittable else {
                     XCTFail("Expected \(targetName) in StorageFixture")
                     return false
                 }
-                tap(target)
-                let confirmed = title.waitForExistence(timeout: 55)
-                XCTAssertTrue(confirmed, "Expected \(targetName) title")
-                return confirmed
+                return enterTarget()
             }
             if local.exists && local.isHittable {
-                tap(local)
+                local.tap()
                 guard storage.waitForExistence(timeout: 60) else {
                     XCTFail("Expected StorageFixture in On My iPhone")
                     return false
@@ -123,26 +133,28 @@ final class FolderUITests: XCTestCase {
             }
             guard up.exists, up.isHittable else { break }
             let previous = up.label
-            print("Files export navigation: backing out via \(previous)")
-            tap(up)
-            let changed = XCTNSPredicateExpectation(predicate: NSPredicate(
-                format: "exists == false OR label != %@", previous), object: up)
-            guard XCTWaiter.wait(for: [changed], timeout: 55) == .completed else {
-                XCTFail("Expected completed Files navigation")
-                return false
-            }
-            // If we just navigated to On My iPhone, wait specifically for
-            // StorageFixture, even when the previous container's cells lag.
+            print("Files navigation: backing out via \(previous)")
+            up.tap()
+            // The awaited storage cell is a concrete destination, not a
+            // broad remote hierarchy or potentially stale title snapshot.
             if previous == "On My iPhone" || previous == "На iPhone" {
                 guard storage.waitForExistence(timeout: 60) else {
                     XCTFail("Expected StorageFixture after opening On My iPhone")
                     return false
                 }
-                continue
+            } else {
+                let changed = XCTNSPredicateExpectation(predicate: NSPredicate(
+                    format: "exists == false OR label != %@", previous), object: up)
+                guard XCTWaiter.wait(for: [changed], timeout: 45) == .completed else {
+                    XCTFail("Expected completed Files navigation")
+                    return false
+                }
             }
         }
-        print("Files nav buttons: \(nav.buttons.allElementsBoundByIndex.map { $0.label })")
-        print("Files cells: \(files.cells.allElementsBoundByIndex.prefix(20).map { $0.label })")
+        let capture = XCTAttachment(screenshot: app.screenshot())
+        capture.name = "Files-navigation-failure"
+        capture.lifetime = .keepAlways
+        add(capture)
         XCTFail("Could not reach StorageFixture/\(targetName); refusing to save elsewhere.")
         return false
     }
@@ -162,7 +174,6 @@ final class FolderUITests: XCTestCase {
         guard result == .completed else {
             let nav = app.navigationBars["FullDocumentManagerViewControllerNavigationBar"]
             print("After transfer action: statusExists=\(status.exists), status=\(status.exists ? status.label : "<absent>"), Files navigation=\(nav.exists)")
-            if nav.exists { print("Files navigation: \(nav.buttons.allElementsBoundByIndex.map { $0.label })") }
             let attachment = XCTAttachment(screenshot: app.screenshot())
             attachment.name = "Folder-transfer-failure"
             attachment.lifetime = .keepAlways
@@ -222,7 +233,7 @@ final class FolderUITests: XCTestCase {
         tap(choose)
         let open = app.buttons.matching(NSPredicate(format: "label IN %@", ["Open", "Открыть"])).firstMatch
         XCTAssertTrue(open.waitForExistence(timeout: 45))
-        let folder = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'FolderTest'")).firstMatch
+        let folder = app.cells.matching(NSPredicate(format: "label IN %@", ["FolderTest", "FolderTest, Folder", "FolderTest, Папка"])).firstMatch
         if !open.isEnabled && folder.exists { folder.tap() }
         tap(open)
         waitForValue("FolderTest", on: choose)
@@ -255,7 +266,9 @@ final class FolderUITests: XCTestCase {
         waitForStatus("ExternalFolderTest", in: app)
     }
     @MainActor private func launchFilesProbe() -> XCUIApplication {
-        let app = launch(["-downloadFixture"])
+        // Give the first real Open picker a deterministic starting folder;
+        // the picker still requires genuine external navigation and grant.
+        let app = launch(["-downloadFixture", "-folderFixture"])
         tap(app.buttons["settings"])
         let disclosure = app.buttons["filesDiagnostic"]
         if !app.buttons["probeOpen"].exists { tap(disclosure) }
